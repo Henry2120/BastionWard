@@ -556,7 +556,7 @@ export class FortressEngine {
 
     let obj: THREE.Object3D | null = hits[0]!.object;
     while (obj) {
-      const ud = obj.userData as { entityKind?: SelectionTarget['kind']; entityId?: string };
+      const ud = obj.userData as { entityKind?: NonNullable<SelectionTarget>['kind']; entityId?: string };
       if (ud && ud.entityKind && ud.entityId) {
         return { kind: ud.entityKind, id: ud.entityId } as SelectionTarget;
       }
