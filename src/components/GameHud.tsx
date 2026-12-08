@@ -21,9 +21,10 @@ import {
   CombatBehaviorMode,
   HudSnapshot,
   ResourceType,
-  SOLDIER_RECRUIT_COST,
   SoldierModelId,
 } from '../game/types';
+import { StudentDefinition, getStudentVariant } from '../game/studentRegistry';
+import { StudentRecruitPicker } from './StudentRecruitPicker';
 
 interface GameHudProps {
   hud: HudSnapshot;
@@ -35,6 +36,7 @@ interface GameHudProps {
   onSelectBuild: (kind: BuildingKind | null) => void;
   onUpgradeCastle: () => void;
   onRecruitSoldier: (modelId: SoldierModelId) => void;
+  onChangeSoldierVariant: (soldierId: string, modelId: SoldierModelId) => void;
   onSelectWorker: (id: string) => void;
   onSelectSoldier: (id: string) => void;
   onSelectCastle: () => void;
@@ -56,6 +58,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSelectBuild,
   onUpgradeCastle,
   onRecruitSoldier,
+  onChangeSoldierVariant,
   onSelectWorker,
   onSelectSoldier,
   onSelectCastle,
@@ -65,6 +68,18 @@ export const GameHud: React.FC<GameHudProps> = ({
   onTriggerTestRaid,
 }) => {
   const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [recruitStudentId, setRecruitStudentId] = useState<string>('serika');
+  const [recruitVariantId, setRecruitVariantId] = useState<SoldierModelId>('serika');
+
+  const handleSelectRecruitStudent = (student: StudentDefinition) => {
+    setRecruitStudentId(student.id);
+    setRecruitVariantId(student.defaultVariantId);
+  };
+
+  const selectedSoldierStudent =
+    hud.selected?.kind === 'soldier' && hud.selected.soldierModelId
+      ? getStudentVariant(hud.selected.soldierModelId)?.student
+      : undefined;
 
   const castleTier = CASTLE_TIERS[hud.castleLevel];
   const castleRatio = Math.max(0, Math.min(100, Math.round((hud.castleHp / Math.max(1, hud.castleMaxHp)) * 100)));
@@ -369,22 +384,15 @@ export const GameHud: React.FC<GameHudProps> = ({
                       Click any worker, soldier, building, or resource deposit in the world or use the roster.
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#2a342e]">
-                    <span className="text-[11px] text-[#b8af9e]">Barracks Recruit ({SOLDIER_RECRUIT_COST.wood}W {SOLDIER_RECRUIT_COST.iron}I {SOLDIER_RECRUIT_COST.gold}G):</span>
-                    <button
-                      type="button"
-                      onClick={() => onRecruitSoldier('serika')}
-                      className="px-2.5 py-1 text-xs font-medium bg-[#27384d] hover:bg-[#314660] text-[#e0f2fe] border border-[#456185] rounded cursor-pointer"
-                    >
-                      + Serika
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onRecruitSoldier('airi')}
-                      className="px-2.5 py-1 text-xs font-medium bg-[#253b37] hover:bg-[#2f4b46] text-[#d1fae5] border border-[#3f6961] rounded cursor-pointer"
-                    >
-                      + Airi
-                    </button>
+                  <div className="pt-2 border-t border-[#2a342e]">
+                    <StudentRecruitPicker
+                      selectedStudentId={recruitStudentId}
+                      selectedVariantId={recruitVariantId}
+                      glbModels={hud.glbModels}
+                      onSelectStudent={handleSelectRecruitStudent}
+                      onSelectVariant={setRecruitVariantId}
+                      onRecruit={onRecruitSoldier}
+                    />
                   </div>
                 </div>
               ) : (
@@ -512,27 +520,36 @@ export const GameHud: React.FC<GameHudProps> = ({
                           </button>
                         </div>
                       </div>
+                      {selectedSoldierStudent && selectedSoldierStudent.variants.length > 1 && (
+                        <div className="flex items-center gap-2 pt-1 border-t border-[#28332c]">
+                          <span className="text-[11px] text-[#98a39b]">Costume:</span>
+                          <select
+                            aria-label="Switch soldier costume"
+                            value={hud.selected.soldierModelId}
+                            onChange={(e) => onChangeSoldierVariant(hud.selected!.id, e.target.value)}
+                            className="px-2 py-0.5 text-xs bg-[#141917] text-[#e0f2fe] border border-[#323d36] rounded focus:outline-none focus:border-[#d4a64a] cursor-pointer"
+                          >
+                            {selectedSoldierStudent.variants.map((variant) => (
+                              <option key={variant.id} value={variant.id}>
+                                {variant.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
                     </div>
                   )}
 
                   {/* Building Controls */}
                   {hud.selected.kind === 'building' && hud.selected.buildingKind === 'barracks' && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onRecruitSoldier('serika')}
-                        className="px-3 py-1.5 text-xs font-medium bg-[#27384d] hover:bg-[#314660] text-[#e0f2fe] border border-[#456185] rounded cursor-pointer"
-                      >
-                        Recruit Serika ({SOLDIER_RECRUIT_COST.wood}W · {SOLDIER_RECRUIT_COST.iron}I · {SOLDIER_RECRUIT_COST.gold}G)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onRecruitSoldier('airi')}
-                        className="px-3 py-1.5 text-xs font-medium bg-[#253b37] hover:bg-[#2f4b46] text-[#d1fae5] border border-[#3f6961] rounded cursor-pointer"
-                      >
-                        Recruit Airi ({SOLDIER_RECRUIT_COST.wood}W · {SOLDIER_RECRUIT_COST.iron}I · {SOLDIER_RECRUIT_COST.gold}G)
-                      </button>
-                    </div>
+                    <StudentRecruitPicker
+                      selectedStudentId={recruitStudentId}
+                      selectedVariantId={recruitVariantId}
+                      glbModels={hud.glbModels}
+                      onSelectStudent={handleSelectRecruitStudent}
+                      onSelectVariant={setRecruitVariantId}
+                      onRecruit={onRecruitSoldier}
+                    />
                   )}
 
                   {hud.selected.kind === 'building' && hud.selected.buildingKind === 'castle' && castleTier.upgradeCost && (
