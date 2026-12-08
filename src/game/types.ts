@@ -17,7 +17,7 @@ export type BuildingKind =
   | 'outpost';
 
 export type SoldierArchetype = 'infantry';
-export type SoldierModelId = 'serika' | 'airi';
+export type SoldierModelId = string;
 export type CombatBehaviorMode = 'assisted' | 'manual';
 
 export type WorkerTask =

@@ -34,6 +34,7 @@ import {
   worldToGrid,
 } from './rules';
 import { hasLocalSave, loadGameLocally, saveGameLocally } from './storage';
+import { formatSoldierDisplayName, getStudentVariant } from './studentRegistry';
 import {
   ApproachDirection,
   BUILDING_DEFS,
@@ -782,6 +783,11 @@ export class FortressEngine {
     this.commandMode = 'none';
     this.notifications = [];
     this.rebuildAllMeshes();
+    for (const s of this.soldiers) {
+      if (s.hp > 0) {
+        this.ensureSoldierModelLoaded(s.modelId);
+      }
+    }
     this.setPhase('playing');
     this.pushNotification('Resumed saved settlement.', 'success');
     this.hudDirty = true;
@@ -941,6 +947,12 @@ export class FortressEngine {
       this.emitHud();
       return;
     }
+    const resolved = getStudentVariant(modelId);
+    if (!resolved) {
+      this.pushNotification(`Selected student model "${modelId}" is unavailable.`, 'warning');
+      this.emitHud();
+      return;
+    }
     if (!canAfford(this.resources, SOLDIER_RECRUIT_COST)) {
       this.pushNotification(
         `Need ${SOLDIER_RECRUIT_COST.wood} Wood, ${SOLDIER_RECRUIT_COST.iron} Iron, ${SOLDIER_RECRUIT_COST.gold} Gold.`,
@@ -951,18 +963,36 @@ export class FortressEngine {
     }
     this.resources = deductCost(this.resources, SOLDIER_RECRUIT_COST);
     const id = `soldier_${this.nextIdCounter++}`;
-    const label = modelId === 'serika' ? 'Serika Guard' : 'Airi Vanguard';
+    const displayName = formatSoldierDisplayName(modelId);
     const spawnAngle = (this.soldiers.length % 6) * 0.7;
     const sx = THREE.MathUtils.clamp(barracks.x + Math.cos(spawnAngle) * 2.8, -24, 24);
     const sz = THREE.MathUtils.clamp(barracks.z + Math.sin(spawnAngle) * 2.8, -24, 24);
 
-    const soldier = createSoldierUnit(id, `${label} #${this.soldiers.length + 1}`, modelId, sx, sz);
+    const soldier = createSoldierUnit(id, `${displayName} #${this.soldiers.length + 1}`, modelId, sx, sz);
     this.soldiers.push(soldier);
     this.createSoldierVisual(soldier);
     this.spawnBurst(sx, 0.8, sz, 0x60a5fa, 10);
     soundSynth.playBuild();
     this.selected = { kind: 'soldier', id: soldier.id };
     this.pushNotification(`Recruited ${soldier.name}.`, 'success');
+    this.emitHud();
+  }
+
+  public changeSoldierVariant(soldierId: string, modelId: SoldierModelId): void {
+    const soldier = this.soldiers.find((s) => s.id === soldierId && s.hp > 0);
+    if (!soldier || soldier.modelId === modelId) return;
+    const resolved = getStudentVariant(modelId);
+    if (!resolved) {
+      this.pushNotification(`Costume variant "${modelId}" is unavailable.`, 'warning');
+      this.emitHud();
+      return;
+    }
+    soldier.modelId = modelId;
+    const numMatch = soldier.name.match(/#\d+$/);
+    soldier.name = `${formatSoldierDisplayName(modelId)}${numMatch ? ` ${numMatch[0]}` : ''}`;
+    this.createSoldierVisual(soldier);
+    soundSynth.playSelect();
+    this.pushNotification(`${soldier.name} switched to ${resolved.variant.label}.`, 'info');
     this.emitHud();
   }
 
@@ -1179,6 +1209,12 @@ export class FortressEngine {
   }
 
   private createSoldierVisual(s: SoldierData): void {
+    const existing = this.soldierMeshes.get(s.id);
+    if (existing) {
+      existing.inst.mixer?.stopAllAction();
+      this.entitiesGroup.remove(existing.inst.root);
+      this.soldierMeshes.delete(s.id);
+    }
     const inst = this.glbLib.instantiateSoldier(s.modelId, this.mats);
     inst.root.position.set(s.x, 0, s.z);
     inst.root.rotation.y = s.facing;
@@ -1187,14 +1223,35 @@ export class FortressEngine {
     inst.root.add(hpBar.group);
     this.entitiesGroup.add(inst.root);
     this.soldierMeshes.set(s.id, { inst, hpBar, phase: Math.random() * Math.PI * 2 });
+    this.switchSoldierClip(inst, s.animState);
+    if (inst.isFallback) {
+      this.ensureSoldierModelLoaded(s.modelId);
+    }
   }
 
-  private refreshFallbackSoldiersWithGlb(): void {
+  private ensureSoldierModelLoaded(modelId: SoldierModelId): void {
+    if (this.glbLib.isLoaded(modelId) || this.glbLib.hasFailed(modelId)) return;
+    const wasLoading = this.glbLib.isLoading(modelId);
+    this.glbLib.loadModel(modelId).then((asset) => {
+      if (this.disposed) return;
+      if (asset) {
+        this.refreshFallbackSoldiersWithGlb(modelId);
+      } else if (!wasLoading) {
+        this.pushNotification(
+          `Model for ${formatSoldierDisplayName(modelId)} failed to load; using fallback guard.`,
+          'warning',
+        );
+      }
+      this.hudDirty = true;
+    });
+  }
+
+  private refreshFallbackSoldiersWithGlb(targetModelId?: SoldierModelId): void {
     for (const s of this.soldiers) {
       if (s.hp <= 0) continue;
+      if (targetModelId && s.modelId !== targetModelId) continue;
       const visual = this.soldierMeshes.get(s.id);
       if (visual && visual.inst.isFallback) {
-        this.entitiesGroup.remove(visual.inst.root);
         this.createSoldierVisual(s);
       }
     }
@@ -1942,7 +1999,7 @@ export class FortressEngine {
           kind: 'soldier',
           id: s.id,
           title: s.name,
-          subtitle: `Infantry (${s.modelId === 'serika' ? 'Serika' : 'Airi'}) · ${s.behaviorMode}`,
+          subtitle: `Infantry (${formatSoldierDisplayName(s.modelId)}) · ${s.behaviorMode}`,
           hp: s.hp,
           maxHp: s.maxHp,
           soldierMode: s.behaviorMode,

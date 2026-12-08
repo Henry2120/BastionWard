@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { EnemyVariant, GlbModelStatus, SoldierModelId } from './types';
+import { getModelUrl, getStudentVariant } from './studentRegistry';
 
 export interface ProceduralTextures {
   grassMap: THREE.CanvasTexture;
@@ -894,10 +895,7 @@ interface CachedGlbAsset {
   targetScale: number;
 }
 
-const MODEL_FILES: Record<SoldierModelId, string> = {
-  serika: '/models/Serika.glb',
-  airi: '/models/Airi.glb',
-};
+const DEFAULT_PRELOAD_IDS: SoldierModelId[] = ['serika', 'airi'];
 
 function findMatchingClip(clips: THREE.AnimationClip[], candidates: string[]): THREE.AnimationClip | null {
   for (const name of candidates) {
@@ -919,7 +917,19 @@ export class GlbCharacterLibrary {
   private failed = new Set<SoldierModelId>();
 
   public async preloadAll(): Promise<void> {
-    await Promise.all([this.loadModel('serika'), this.loadModel('airi')]);
+    await Promise.all(DEFAULT_PRELOAD_IDS.map((id) => this.loadModel(id)));
+  }
+
+  public isLoaded(modelId: SoldierModelId): boolean {
+    return this.cache.has(modelId);
+  }
+
+  public isLoading(modelId: SoldierModelId): boolean {
+    return this.loadingPromises.has(modelId) && !this.cache.has(modelId) && !this.failed.has(modelId);
+  }
+
+  public hasFailed(modelId: SoldierModelId): boolean {
+    return this.failed.has(modelId);
   }
 
   public async loadModel(modelId: SoldierModelId): Promise<CachedGlbAsset | null> {
@@ -927,19 +937,34 @@ export class GlbCharacterLibrary {
     if (this.failed.has(modelId)) return null;
     if (this.loadingPromises.has(modelId)) return this.loadingPromises.get(modelId)!;
 
-    const fileName = MODEL_FILES[modelId];
+    const resolved = getStudentVariant(modelId);
+    if (!resolved) {
+      this.failed.add(modelId);
+      return null;
+    }
+
+    const fileName = getModelUrl(resolved.variant.fileName);
     const promise = new Promise<CachedGlbAsset | null>((resolve) => {
       this.loader.load(
         fileName,
         (gltf) => {
           const clips = gltf.animations ?? [];
           const clipMap = {
-            idle: findMatchingClip(clips, ['Normal_Idle', 'Stand_Idle', 'Idle', 'Cafe_Idle', 'Formation_Idle']),
+            idle: findMatchingClip(clips, [
+              'Normal_Idle',
+              'Normal01_Idle',
+              'Stand_Idle',
+              'Idle',
+              'Cafe_Idle',
+              'Formation_Idle',
+            ]),
             move: findMatchingClip(clips, ['Move_Ing', 'Walk', 'Cafe_Walk', 'Run']),
             attack: findMatchingClip(clips, [
               'Normal_Attack_Ing',
+              'Normal01_Attack_Ing',
               'Stand_Attack_Ing',
               'Normal_Attack_Start',
+              'Normal01_Attack_Start',
               'Exs',
               'Attack',
               'Cafe_Reaction',
@@ -1038,12 +1063,19 @@ export class GlbCharacterLibrary {
   }
 
   public getStatuses(): GlbModelStatus[] {
-    return (['serika', 'airi'] as SoldierModelId[]).map((id) => {
+    const trackedIds = new Set<SoldierModelId>([
+      ...DEFAULT_PRELOAD_IDS,
+      ...this.cache.keys(),
+      ...this.failed.values(),
+      ...this.loadingPromises.keys(),
+    ]);
+    return Array.from(trackedIds).map((id) => {
       const cached = this.cache.get(id);
+      const resolved = getStudentVariant(id);
       if (!cached) {
         return {
           modelId: id,
-          fileName: MODEL_FILES[id],
+          fileName: resolved ? getModelUrl(resolved.variant.fileName) : id,
           loaded: false,
           fallbackUsed: this.failed.has(id),
           availableClips: [],

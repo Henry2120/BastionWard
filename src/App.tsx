@@ -99,6 +99,9 @@ export default function App() {
           onSelectBuild={(kind) => engineRef.current?.setBuildMode(kind)}
           onUpgradeCastle={() => engineRef.current?.upgradeCastle()}
           onRecruitSoldier={(modelId) => engineRef.current?.recruitSoldier(modelId)}
+          onChangeSoldierVariant={(soldierId, modelId) =>
+            engineRef.current?.changeSoldierVariant(soldierId, modelId)
+          }
           onSelectWorker={(id) => engineRef.current?.selectWorkerById(id)}
           onSelectSoldier={(id) => engineRef.current?.selectSoldierById(id)}
           onSelectCastle={() => engineRef.current?.selectCastle()}
