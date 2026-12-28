@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  CURRENT_RECRUITABLE_STUDENTS,
+  CURRENT_RECRUIT_MODEL_ID,
+  CURRENT_RECRUIT_STUDENT_ID,
   EXCLUDED_MODEL_ASSETS,
   STUDENT_ROSTER,
   formatSoldierDisplayName,
@@ -61,6 +64,25 @@ test('preserves existing Serika and Airi IDs and paths', () => {
   assert.equal(airi.variant.label, 'Original');
   assert.equal(getModelUrl(airi.variant.fileName), '/models/Airi.glb');
   assert.equal(formatSoldierDisplayName('airi'), 'Airi');
+});
+
+test('current recruitment policy exposes only Hina (Dress) without shrinking the registry', () => {
+  assert.equal(CURRENT_RECRUIT_STUDENT_ID, 'hina');
+  assert.equal(CURRENT_RECRUIT_MODEL_ID, 'hina__dress');
+  assert.equal(CURRENT_RECRUITABLE_STUDENTS.length, 1);
+
+  const [student] = CURRENT_RECRUITABLE_STUDENTS;
+  assert.ok(student);
+  assert.equal(student.id, 'hina');
+  assert.equal(student.defaultVariantId, CURRENT_RECRUIT_MODEL_ID);
+  assert.deepEqual(student.variants.map((variant) => variant.id), ['hina__dress']);
+
+  const model = getStudentVariant(CURRENT_RECRUIT_MODEL_ID);
+  assert.ok(model);
+  assert.equal(model.student.id, 'hina');
+  assert.equal(model.variant.fileName, 'Hina (Dress).glb');
+  assert.equal(getModelUrl(model.variant.fileName), '/models/Hina%20(Dress).glb');
+  assert.equal(getStudentById('serika')?.name, 'Serika');
 });
 
 test('groups costume variants under one student and keeps distinct students separate', () => {

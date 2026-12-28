@@ -18,6 +18,9 @@ export interface ExcludedModelEntry {
   reason: string;
 }
 
+export const CURRENT_RECRUIT_STUDENT_ID = 'hina';
+export const CURRENT_RECRUIT_MODEL_ID: SoldierModelId = 'hina__dress';
+
 export const EXCLUDED_MODEL_ASSETS: ExcludedModelEntry[] = [
   {
     "fileName": "AniVerse_Fire_Stage.glb",
@@ -2583,6 +2586,15 @@ export function getStudentVariant(
 ): { student: StudentDefinition; variant: StudentVariant } | undefined {
   return VARIANT_LOOKUP.get(modelId);
 }
+
+const currentRecruit = VARIANT_LOOKUP.get(CURRENT_RECRUIT_MODEL_ID);
+export const CURRENT_RECRUITABLE_STUDENTS: StudentDefinition[] = currentRecruit
+  ? [{
+      ...currentRecruit.student,
+      defaultVariantId: currentRecruit.variant.id,
+      variants: [currentRecruit.variant],
+    }]
+  : [];
 
 export function getModelUrl(fileName: string): string {
   return `/models/${encodeURIComponent(fileName)}`;

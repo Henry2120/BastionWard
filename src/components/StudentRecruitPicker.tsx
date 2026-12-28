@@ -1,9 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, Search, Sparkles, UserPlus, X } from 'lucide-react';
 import {
-  STUDENT_ROSTER,
+  CURRENT_RECRUITABLE_STUDENTS,
   StudentDefinition,
-  getStudentById,
 } from '../game/studentRegistry';
 import { GlbModelStatus, SOLDIER_RECRUIT_COST, SoldierModelId } from '../game/types';
 
@@ -26,10 +25,11 @@ export const StudentRecruitPicker: React.FC<StudentRecruitPickerProps> = ({
 }) => {
   const [rosterOpen, setRosterOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const [multiOnly, setMultiOnly] = useState(false);
 
   const activeStudent = useMemo(
-    () => getStudentById(selectedStudentId) ?? STUDENT_ROSTER[0]!,
+    () =>
+      CURRENT_RECRUITABLE_STUDENTS.find((student) => student.id === selectedStudentId) ??
+      CURRENT_RECRUITABLE_STUDENTS[0]!,
     [selectedStudentId],
   );
 
@@ -42,13 +42,12 @@ export const StudentRecruitPicker: React.FC<StudentRecruitPickerProps> = ({
 
   const filteredStudents = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return STUDENT_ROSTER.filter((s) => {
-      if (multiOnly && s.variants.length <= 1) return false;
+    return CURRENT_RECRUITABLE_STUDENTS.filter((s) => {
       if (!q) return true;
       if (s.name.toLowerCase().includes(q)) return true;
       return s.variants.some((v) => v.label.toLowerCase().includes(q));
     });
-  }, [query, multiOnly]);
+  }, [query]);
 
   const modelStatus = glbModels.find((m) => m.modelId === activeVariant.id);
 
@@ -62,7 +61,7 @@ export const StudentRecruitPicker: React.FC<StudentRecruitPickerProps> = ({
           <div className="flex items-center justify-between gap-2">
             <div>
               <h4 className="text-xs font-semibold text-[#f5efe4]">
-                Student Roster ({STUDENT_ROSTER.length} Students)
+                Student Roster ({CURRENT_RECRUITABLE_STUDENTS.length} Student)
               </h4>
               <p className="text-[11px] text-[#98a39b]">
                 Select a student, then choose a costume variant.
@@ -90,18 +89,6 @@ export const StudentRecruitPicker: React.FC<StudentRecruitPickerProps> = ({
                 className="w-full pl-8 pr-2.5 py-1.5 bg-[#101512] border border-[#323e37] rounded text-xs text-[#f4efe6] placeholder-[#78837b] focus:outline-none focus:border-[#d4a64a]"
               />
             </div>
-            <button
-              type="button"
-              onClick={() => setMultiOnly((m) => !m)}
-              className={`px-2 py-1.5 text-[11px] rounded border whitespace-nowrap cursor-pointer transition-colors ${
-                multiOnly
-                  ? 'bg-[#362c18] border-[#d4a64a] text-[#fde68a]'
-                  : 'bg-[#1b221e] hover:bg-[#242e29] border-[#323e37] text-[#b7c0ba]'
-              }`}
-              title="Show only students with multiple costume variants"
-            >
-              Multi-Outfit
-            </button>
           </div>
 
           {/* Unique Student List (1 entry per student) */}
@@ -185,7 +172,7 @@ export const StudentRecruitPicker: React.FC<StudentRecruitPickerProps> = ({
           onClick={() => setRosterOpen((o) => !o)}
           className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] bg-[#1a221e] hover:bg-[#25302a] text-[#e6c478] border border-[#3a473f] rounded cursor-pointer"
         >
-          Roster ({STUDENT_ROSTER.length})
+          Roster ({CURRENT_RECRUITABLE_STUDENTS.length})
           {rosterOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
         </button>
       </div>
@@ -215,7 +202,7 @@ export const StudentRecruitPicker: React.FC<StudentRecruitPickerProps> = ({
           </select>
         ) : (
           <span className="px-2 py-1 text-[11px] bg-[#141917] text-[#9ca8a0] border border-[#2c3630] rounded">
-            Original
+            {activeVariant.label}
           </span>
         )}
 

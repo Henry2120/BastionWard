@@ -107,11 +107,23 @@ export function canPlaceBuilding(
   return true;
 }
 
-export function canAfford(pool: ResourcePool, cost: ResourcePool): boolean {
-  return pool.wood >= cost.wood && pool.iron >= cost.iron && pool.gold >= cost.gold;
+export const INFINITE_RESOURCES_ENABLED = true;
+
+export function canAfford(
+  pool: ResourcePool,
+  cost: ResourcePool,
+  infiniteResources = INFINITE_RESOURCES_ENABLED,
+): boolean {
+  return infiniteResources ||
+    (pool.wood >= cost.wood && pool.iron >= cost.iron && pool.gold >= cost.gold);
 }
 
-export function deductCost(pool: ResourcePool, cost: ResourcePool): ResourcePool {
+export function deductCost(
+  pool: ResourcePool,
+  cost: ResourcePool,
+  infiniteResources = INFINITE_RESOURCES_ENABLED,
+): ResourcePool {
+  if (infiniteResources) return { ...pool };
   return {
     wood: Math.max(0, pool.wood - cost.wood),
     iron: Math.max(0, pool.iron - cost.iron),
@@ -248,12 +260,11 @@ export function createInitialMap(seed: number): {
     }
   }
 
-  // Starting 4 workers around the castle courtyard
-  const workerOffsets = [
-    { x: -3.4, z: 2.8, name: 'Alden' },
-    { x: 3.4, z: 2.8, name: 'Bram' },
-    { x: -3.4, z: -2.8, name: 'Cora' },
-    { x: 3.4, z: -2.8, name: 'Doran' },
+  // One starting worker per resource, around the castle courtyard.
+  const workerOffsets: Array<{ x: number; z: number; name: string; resourceType: ResourceType }> = [
+    { x: -3.4, z: 2.8, name: 'Alden', resourceType: 'wood' },
+    { x: 3.4, z: 2.8, name: 'Bram', resourceType: 'iron' },
+    { x: -3.4, z: -2.8, name: 'Cora', resourceType: 'gold' },
   ];
   const workers: WorkerData[] = workerOffsets.map((w, i) => ({
     id: `worker_${i + 1}`,
@@ -277,6 +288,11 @@ export function createInitialMap(seed: number): {
     hitFlash: 0,
   }));
 
+  workers.forEach((worker, index) => {
+    const node = findNearestNode(worker.x, worker.z, resourceNodes, workerOffsets[index]!.resourceType);
+    if (node) assignWorkerToResourceNode(worker, node);
+  });
+
   return { buildings, resourceNodes, workers };
 }
 
@@ -297,6 +313,13 @@ export function findNearestNode(
     }
   }
   return best;
+}
+
+export function assignWorkerToResourceNode(worker: WorkerData, node: ResourceNodeData): void {
+  worker.targetResourceType = node.type;
+  worker.targetNodeId = node.id;
+  worker.moveTarget = null;
+  worker.task = worker.carryAmount > 0 ? 'returning' : 'moving_to_node';
 }
 
 export function findNearestDropoff(
@@ -322,12 +345,13 @@ export function findNearestDropoff(
 export function upgradeCastleBuilding(
   castle: BuildingData,
   resources: ResourcePool,
+  infiniteResources = INFINITE_RESOURCES_ENABLED,
 ): { upgraded: boolean; nextResources: ResourcePool; nextCastle: BuildingData } {
   if (castle.kind !== 'castle' || castle.level >= 3) {
     return { upgraded: false, nextResources: resources, nextCastle: castle };
   }
   const spec = CASTLE_TIERS[castle.level];
-  if (!spec.upgradeCost || !canAfford(resources, spec.upgradeCost)) {
+  if (!spec.upgradeCost || !canAfford(resources, spec.upgradeCost, infiniteResources)) {
     return { upgraded: false, nextResources: resources, nextCastle: castle };
   }
   const nextLevel = (castle.level + 1) as 2 | 3;
@@ -335,7 +359,7 @@ export function upgradeCastleBuilding(
   const hpBonus = nextSpec.maxHp - spec.maxHp;
   return {
     upgraded: true,
-    nextResources: deductCost(resources, spec.upgradeCost),
+    nextResources: deductCost(resources, spec.upgradeCost, infiniteResources),
     nextCastle: {
       ...castle,
       level: nextLevel,

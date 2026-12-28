@@ -12,7 +12,7 @@ const INITIAL_HUD: HudSnapshot = {
   seed: 4201,
   speed: 1,
   resources: { ...STARTING_RESOURCES },
-  workerCount: 4,
+  workerCount: 3,
   soldierCount: 0,
   enemyCount: 0,
   castleHp: CASTLE_TIERS[1].maxHp,
@@ -99,9 +99,6 @@ export default function App() {
           onSelectBuild={(kind) => engineRef.current?.setBuildMode(kind)}
           onUpgradeCastle={() => engineRef.current?.upgradeCastle()}
           onRecruitSoldier={(modelId) => engineRef.current?.recruitSoldier(modelId)}
-          onChangeSoldierVariant={(soldierId, modelId) =>
-            engineRef.current?.changeSoldierVariant(soldierId, modelId)
-          }
           onSelectWorker={(id) => engineRef.current?.selectWorkerById(id)}
           onSelectSoldier={(id) => engineRef.current?.selectSoldierById(id)}
           onSelectCastle={() => engineRef.current?.selectCastle()}

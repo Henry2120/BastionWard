@@ -15,6 +15,7 @@ import {
 import { soundSynth } from './audio';
 import {
   addResources,
+  assignWorkerToResourceNode,
   canAfford,
   canPlaceBuilding,
   createEnemyUnit,
@@ -34,7 +35,11 @@ import {
   worldToGrid,
 } from './rules';
 import { hasLocalSave, loadGameLocally, saveGameLocally } from './storage';
-import { formatSoldierDisplayName, getStudentVariant } from './studentRegistry';
+import {
+  CURRENT_RECRUIT_MODEL_ID,
+  formatSoldierDisplayName,
+  getStudentVariant,
+} from './studentRegistry';
 import {
   ApproachDirection,
   BUILDING_DEFS,
@@ -756,7 +761,15 @@ export class FortressEngine {
     this.rebuildAllMeshes();
     this.setPhase(targetPhase);
     if (targetPhase === 'playing') {
-      this.pushNotification('Assign workers to gather Wood, Iron, and Gold. Build walls to guard the Keep.', 'info');
+      const resourceTypes: ResourceType[] = ['wood', 'iron', 'gold'];
+      const assignedTypes = resourceTypes.filter((type) =>
+        this.workers.some((worker) => worker.targetResourceType === type && worker.targetNodeId),
+      );
+      const missingTypes = resourceTypes.filter((type) => !assignedTypes.includes(type));
+      const assignmentMessage = missingTypes.length === 0
+        ? 'Three workers are gathering Wood, Iron, and Gold.'
+        : `Workers assigned to ${assignedTypes.join(', ') || 'no resources'}; no ${missingTypes.join(', ')} deposit was available, so those workers are idle.`;
+      this.pushNotification(`${assignmentMessage} Build walls to guard the Keep.`, 'info');
     }
     this.hudDirty = true;
   }
@@ -893,10 +906,7 @@ export class FortressEngine {
   }
 
   private assignWorkerToNode(worker: WorkerData, node: ResourceNodeData): void {
-    worker.targetResourceType = node.type;
-    worker.targetNodeId = node.id;
-    worker.moveTarget = null;
-    worker.task = worker.carryAmount > 0 ? 'returning' : 'moving_to_node';
+    assignWorkerToResourceNode(worker, node);
     if (worker.task === 'returning') {
       const dropoff = findNearestDropoff(worker.x, worker.z, this.buildings);
       worker.targetDropoffId = dropoff?.id ?? null;
@@ -940,7 +950,12 @@ export class FortressEngine {
     this.emitHud();
   }
 
-  public recruitSoldier(modelId: SoldierModelId = 'serika'): void {
+  public recruitSoldier(modelId: SoldierModelId = CURRENT_RECRUIT_MODEL_ID): void {
+    if (modelId !== CURRENT_RECRUIT_MODEL_ID) {
+      this.pushNotification('Only Hina (Dress) is currently available for recruitment.', 'warning');
+      this.emitHud();
+      return;
+    }
     const barracks = this.buildings.find((b) => b.kind === 'barracks' && b.hp > 0);
     if (!barracks) {
       this.pushNotification('Construct a Barracks before recruiting soldiers.', 'warning');
@@ -981,6 +996,11 @@ export class FortressEngine {
   public changeSoldierVariant(soldierId: string, modelId: SoldierModelId): void {
     const soldier = this.soldiers.find((s) => s.id === soldierId && s.hp > 0);
     if (!soldier || soldier.modelId === modelId) return;
+    if (modelId !== CURRENT_RECRUIT_MODEL_ID) {
+      this.pushNotification('Only Hina (Dress) is currently available.', 'warning');
+      this.emitHud();
+      return;
+    }
     const resolved = getStudentVariant(modelId);
     if (!resolved) {
       this.pushNotification(`Costume variant "${modelId}" is unavailable.`, 'warning');

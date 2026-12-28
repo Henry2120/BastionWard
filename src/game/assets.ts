@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { EnemyVariant, GlbModelStatus, SoldierModelId } from './types';
-import { getModelUrl, getStudentVariant } from './studentRegistry';
+import { CURRENT_RECRUIT_MODEL_ID, getModelUrl, getStudentVariant } from './studentRegistry';
 
 export interface ProceduralTextures {
   grassMap: THREE.CanvasTexture;
@@ -895,7 +895,7 @@ interface CachedGlbAsset {
   targetScale: number;
 }
 
-const DEFAULT_PRELOAD_IDS: SoldierModelId[] = ['serika', 'airi'];
+const DEFAULT_PRELOAD_IDS: SoldierModelId[] = [CURRENT_RECRUIT_MODEL_ID, 'serika', 'airi'];
 
 function findMatchingClip(clips: THREE.AnimationClip[], candidates: string[]): THREE.AnimationClip | null {
   for (const name of candidates) {

@@ -23,7 +23,12 @@ import {
   ResourceType,
   SoldierModelId,
 } from '../game/types';
-import { StudentDefinition, getStudentVariant } from '../game/studentRegistry';
+import { canAfford } from '../game/rules';
+import {
+  CURRENT_RECRUIT_MODEL_ID,
+  CURRENT_RECRUIT_STUDENT_ID,
+  StudentDefinition,
+} from '../game/studentRegistry';
 import { StudentRecruitPicker } from './StudentRecruitPicker';
 
 interface GameHudProps {
@@ -36,7 +41,6 @@ interface GameHudProps {
   onSelectBuild: (kind: BuildingKind | null) => void;
   onUpgradeCastle: () => void;
   onRecruitSoldier: (modelId: SoldierModelId) => void;
-  onChangeSoldierVariant: (soldierId: string, modelId: SoldierModelId) => void;
   onSelectWorker: (id: string) => void;
   onSelectSoldier: (id: string) => void;
   onSelectCastle: () => void;
@@ -58,7 +62,6 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSelectBuild,
   onUpgradeCastle,
   onRecruitSoldier,
-  onChangeSoldierVariant,
   onSelectWorker,
   onSelectSoldier,
   onSelectCastle,
@@ -68,18 +71,13 @@ export const GameHud: React.FC<GameHudProps> = ({
   onTriggerTestRaid,
 }) => {
   const [dockCollapsed, setDockCollapsed] = useState(false);
-  const [recruitStudentId, setRecruitStudentId] = useState<string>('serika');
-  const [recruitVariantId, setRecruitVariantId] = useState<SoldierModelId>('serika');
+  const [recruitStudentId, setRecruitStudentId] = useState<string>(CURRENT_RECRUIT_STUDENT_ID);
+  const [recruitVariantId, setRecruitVariantId] = useState<SoldierModelId>(CURRENT_RECRUIT_MODEL_ID);
 
   const handleSelectRecruitStudent = (student: StudentDefinition) => {
     setRecruitStudentId(student.id);
     setRecruitVariantId(student.defaultVariantId);
   };
-
-  const selectedSoldierStudent =
-    hud.selected?.kind === 'soldier' && hud.selected.soldierModelId
-      ? getStudentVariant(hud.selected.soldierModelId)?.student
-      : undefined;
 
   const castleTier = CASTLE_TIERS[hud.castleLevel];
   const castleRatio = Math.max(0, Math.min(100, Math.round((hud.castleHp / Math.max(1, hud.castleMaxHp)) * 100)));
@@ -300,10 +298,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 {BUILD_LIST.map((kind) => {
                   const def = BUILDING_DEFS[kind];
                   const active = hud.buildMode === kind;
-                  const affordable =
-                    hud.resources.wood >= def.cost.wood &&
-                    hud.resources.iron >= def.cost.iron &&
-                    hud.resources.gold >= def.cost.gold;
+                  const affordable = canAfford(hud.resources, def.cost);
                   return (
                     <button
                       key={kind}
@@ -520,23 +515,6 @@ export const GameHud: React.FC<GameHudProps> = ({
                           </button>
                         </div>
                       </div>
-                      {selectedSoldierStudent && selectedSoldierStudent.variants.length > 1 && (
-                        <div className="flex items-center gap-2 pt-1 border-t border-[#28332c]">
-                          <span className="text-[11px] text-[#98a39b]">Costume:</span>
-                          <select
-                            aria-label="Switch soldier costume"
-                            value={hud.selected.soldierModelId}
-                            onChange={(e) => onChangeSoldierVariant(hud.selected!.id, e.target.value)}
-                            className="px-2 py-0.5 text-xs bg-[#141917] text-[#e0f2fe] border border-[#323d36] rounded focus:outline-none focus:border-[#d4a64a] cursor-pointer"
-                          >
-                            {selectedSoldierStudent.variants.map((variant) => (
-                              <option key={variant.id} value={variant.id}>
-                                {variant.label}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
                     </div>
                   )}
 

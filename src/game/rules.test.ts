@@ -1,21 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  addResources,
   canAfford,
   canPlaceBuilding,
-  createEnemyUnit,
   createInitialMap,
+  createEnemyUnit,
   createSoldierUnit,
   deductCost,
   deserializeGameState,
   findBlockingBuilding,
   gridToWorldCenter,
+  INFINITE_RESOURCES_ENABLED,
   isCastleBreached,
   selectSoldierTarget,
   serializeGameState,
   upgradeCastleBuilding,
 } from './rules';
-import { BUILDING_DEFS, CASTLE_TIERS, STARTING_RESOURCES } from './types';
+import { BUILDING_DEFS, CASTLE_TIERS, SOLDIER_RECRUIT_COST, STARTING_RESOURCES } from './types';
 
 test('seeded map generation is deterministic and varies across seeds', () => {
   const mapA1 = createInitialMap(101);
@@ -25,7 +27,19 @@ test('seeded map generation is deterministic and varies across seeds', () => {
   assert.deepEqual(mapA1.resourceNodes, mapA2.resourceNodes);
   assert.notDeepEqual(mapA1.resourceNodes, mapB.resourceNodes);
   assert.equal(mapA1.buildings[0]?.kind, 'castle');
-  assert.equal(mapA1.workers.length, 4);
+  assert.equal(mapA1.workers.length, 3);
+  assert.deepEqual(
+    mapA1.workers.map((worker) => worker.targetResourceType).sort(),
+    ['gold', 'iron', 'wood'],
+  );
+  for (const worker of mapA1.workers) {
+    assert.equal(worker.task, 'moving_to_node');
+    const node = mapA1.resourceNodes.find((resourceNode) => resourceNode.id === worker.targetNodeId);
+    assert.ok(node);
+    assert.equal(node.type, worker.targetResourceType);
+    assert.ok(node.remaining > 0);
+  }
+  assert.equal(new Set(mapA1.workers.map((worker) => worker.targetNodeId)).size, 3);
   assert.ok(mapA1.resourceNodes.some((n) => n.type === 'wood'));
   assert.ok(mapA1.resourceNodes.some((n) => n.type === 'iron'));
   assert.ok(mapA1.resourceNodes.some((n) => n.type === 'gold'));
@@ -51,22 +65,46 @@ test('resource deduction and castle upgrade progression Lv1 -> Lv2 -> Lv3', () =
   const castle = map.buildings[0]!;
   let pool = { wood: 500, iron: 500, gold: 500 };
 
-  assert.equal(canAfford(pool, BUILDING_DEFS.wall.cost), true);
-  pool = deductCost(pool, BUILDING_DEFS.wall.cost);
+  assert.equal(canAfford(pool, BUILDING_DEFS.wall.cost, false), true);
+  pool = deductCost(pool, BUILDING_DEFS.wall.cost, false);
   assert.equal(pool.wood, 500 - BUILDING_DEFS.wall.cost.wood);
 
-  const up2 = upgradeCastleBuilding(castle, pool);
+  const up2 = upgradeCastleBuilding(castle, pool, false);
   assert.equal(up2.upgraded, true);
   assert.equal(up2.nextCastle.level, 2);
   assert.equal(up2.nextCastle.maxHp, CASTLE_TIERS[2].maxHp);
 
-  const up3 = upgradeCastleBuilding(up2.nextCastle, up2.nextResources);
+  const up3 = upgradeCastleBuilding(up2.nextCastle, up2.nextResources, false);
   assert.equal(up3.upgraded, true);
   assert.equal(up3.nextCastle.level, 3);
   assert.equal(up3.nextCastle.maxHp, CASTLE_TIERS[3].maxHp);
 
-  const upMax = upgradeCastleBuilding(up3.nextCastle, up3.nextResources);
+  const upMax = upgradeCastleBuilding(up3.nextCastle, up3.nextResources, false);
   assert.equal(upMax.upgraded, false);
+});
+
+test('infinite-resource policy permits costs without spending and can be disabled', () => {
+  assert.equal(INFINITE_RESOURCES_ENABLED, true);
+  const empty = { wood: 0, iron: 0, gold: 0 };
+  const costs = [BUILDING_DEFS.wall.cost, SOLDIER_RECRUIT_COST, CASTLE_TIERS[1].upgradeCost!];
+
+  for (const cost of costs) {
+    assert.equal(canAfford(empty, cost), true);
+    assert.deepEqual(deductCost(empty, cost), empty);
+    assert.equal(canAfford(empty, cost, false), false);
+  }
+
+  const castle = createInitialMap(8).buildings[0]!;
+  const freeUpgrade = upgradeCastleBuilding(castle, empty);
+  assert.equal(freeUpgrade.upgraded, true);
+  assert.deepEqual(freeUpgrade.nextResources, empty);
+
+  const deniedUpgrade = upgradeCastleBuilding(castle, empty, false);
+  assert.equal(deniedUpgrade.upgraded, false);
+  assert.deepEqual(deniedUpgrade.nextResources, empty);
+  assert.deepEqual(deductCost(empty, BUILDING_DEFS.wall.cost, false), empty);
+
+  assert.deepEqual(addResources(empty, 'wood', 10), { wood: 10, iron: 0, gold: 0 });
 });
 
 test('walls block enemy advance toward castle until destroyed', () => {
@@ -163,6 +201,7 @@ test('versioned save/load round-trip preserves state and rejects mismatched vers
   assert.equal(loaded.seed, 99);
   assert.equal(loaded.resources.wood, 333);
   assert.equal(loaded.soldiers.length, 1);
+  assert.deepEqual(loaded.workers, map.workers);
 
   const badVersion = raw.replace('"version":1', '"version":999');
   assert.equal(deserializeGameState(badVersion), null);
