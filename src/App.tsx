@@ -98,6 +98,7 @@ export default function App() {
           onSave={() => engineRef.current?.saveCurrentGame()}
           onSelectBuild={(kind) => engineRef.current?.setBuildMode(kind)}
           onUpgradeCastle={() => engineRef.current?.upgradeCastle()}
+          onDismantleBuilding={(id) => engineRef.current?.dismantleBuilding(id)}
           onRecruitSoldier={(modelId) => engineRef.current?.recruitSoldier(modelId)}
           onSelectWorker={(id) => engineRef.current?.selectWorkerById(id)}
           onSelectSoldier={(id) => engineRef.current?.selectSoldierById(id)}

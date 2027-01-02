@@ -138,6 +138,45 @@ export function addResources(pool: ResourcePool, type: ResourceType, amount: num
   };
 }
 
+export function canDismantleBuilding(building: BuildingData | undefined): boolean {
+  return Boolean(building && building.hp > 0 && building.kind !== 'castle');
+}
+
+export function refundBuildingCost(pool: ResourcePool, kind: BuildingKind): ResourcePool {
+  const cost = BUILDING_DEFS[kind].cost;
+  let next = addResources(pool, 'wood', cost.wood);
+  next = addResources(next, 'iron', cost.iron);
+  next = addResources(next, 'gold', cost.gold);
+  return next;
+}
+
+export function dismantleBuildingInState(
+  buildings: BuildingData[],
+  resources: ResourcePool,
+  buildingId: string,
+): {
+  dismantled: boolean;
+  removed: BuildingData | null;
+  nextBuildings: BuildingData[];
+  nextResources: ResourcePool;
+} {
+  const target = buildings.find((b) => b.id === buildingId);
+  if (!canDismantleBuilding(target) || !target) {
+    return {
+      dismantled: false,
+      removed: null,
+      nextBuildings: buildings,
+      nextResources: resources,
+    };
+  }
+  return {
+    dismantled: true,
+    removed: target,
+    nextBuildings: buildings.filter((b) => b.id !== buildingId),
+    nextResources: refundBuildingCost(resources, target.kind),
+  };
+}
+
 export function distance2D(ax: number, az: number, bx: number, bz: number): number {
   return Math.hypot(bx - ax, bz - az);
 }
@@ -371,6 +410,455 @@ export function upgradeCastleBuilding(
 
 export function getBuildingRadius(building: BuildingData): number {
   return building.footprint === 2 ? 2.0 : 1.0;
+}
+
+export interface BuildingBounds {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+/**
+ * Friendly units (workers and students) route around ordinary solid buildings
+ * but intentionally treat walls separately from ordinary buildings.
+ */
+export function isOrdinaryObstacleBuilding(building: BuildingData): boolean {
+  return (
+    building.hp > 0 &&
+    building.kind !== 'wall' &&
+    Boolean(BUILDING_DEFS[building.kind].blocksMovement)
+  );
+}
+
+export function getBuildingBounds(building: BuildingData): BuildingBounds {
+  return {
+    minX: building.gridX * CELL_SIZE,
+    maxX: (building.gridX + building.footprint) * CELL_SIZE,
+    minZ: building.gridZ * CELL_SIZE,
+    maxZ: (building.gridZ + building.footprint) * CELL_SIZE,
+  };
+}
+
+export function distanceToBuildingEdge(x: number, z: number, building: BuildingData): number {
+  const b = getBuildingBounds(building);
+  const dx = Math.max(0, b.minX - x, x - b.maxX);
+  const dz = Math.max(0, b.minZ - z, z - b.maxZ);
+  return Math.hypot(dx, dz);
+}
+
+const NAV_GRID_DIM = GRID_MAX - GRID_MIN + 1; // 28
+const NAV_CLEARANCE_DEFAULT = 0.32;
+
+function clampGridCoord(v: number): number {
+  return Math.max(GRID_MIN, Math.min(GRID_MAX, v));
+}
+
+function navCellIndex(gx: number, gz: number): number {
+  return (gz - GRID_MIN) * NAV_GRID_DIM + (gx - GRID_MIN);
+}
+
+function buildFriendlyBlockedMask(
+  buildings: BuildingData[],
+  ignoreBuildingId?: string,
+): Uint8Array {
+  const blocked = new Uint8Array(NAV_GRID_DIM * NAV_GRID_DIM);
+  for (const b of buildings) {
+    if (!isOrdinaryObstacleBuilding(b)) continue;
+    if (ignoreBuildingId && b.id === ignoreBuildingId) continue;
+    const cells = getOccupiedCells(b.gridX, b.gridZ, b.footprint);
+    for (const c of cells) {
+      if (c.gx >= GRID_MIN && c.gx <= GRID_MAX && c.gz >= GRID_MIN && c.gz <= GRID_MAX) {
+        blocked[navCellIndex(c.gx, c.gz)] = 1;
+      }
+    }
+  }
+  return blocked;
+}
+
+export function isCellBlockedForFriendly(
+  gx: number,
+  gz: number,
+  buildings: BuildingData[],
+  ignoreBuildingId?: string,
+): boolean {
+  if (gx < GRID_MIN || gx > GRID_MAX || gz < GRID_MIN || gz > GRID_MAX) return true;
+  for (const b of buildings) {
+    if (!isOrdinaryObstacleBuilding(b)) continue;
+    if (ignoreBuildingId && b.id === ignoreBuildingId) continue;
+    if (
+      gx >= b.gridX &&
+      gx < b.gridX + b.footprint &&
+      gz >= b.gridZ &&
+      gz < b.gridZ + b.footprint
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function segmentIntersectsRect(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  minX: number,
+  maxX: number,
+  minZ: number,
+  maxZ: number,
+): boolean {
+  const dx = bx - ax;
+  const dz = bz - az;
+  let tMin = 0;
+  let tMax = 1;
+
+  if (Math.abs(dx) < 1e-8) {
+    if (ax < minX || ax > maxX) return false;
+  } else {
+    let t1 = (minX - ax) / dx;
+    let t2 = (maxX - ax) / dx;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    tMin = Math.max(tMin, t1);
+    tMax = Math.min(tMax, t2);
+    if (tMin > tMax) return false;
+  }
+
+  if (Math.abs(dz) < 1e-8) {
+    if (az < minZ || az > maxZ) return false;
+  } else {
+    let t1 = (minZ - az) / dz;
+    let t2 = (maxZ - az) / dz;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    tMin = Math.max(tMin, t1);
+    tMax = Math.min(tMax, t2);
+    if (tMin > tMax) return false;
+  }
+
+  return true;
+}
+
+export function hasClearFriendlyLine(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  buildings: BuildingData[],
+  clearance = NAV_CLEARANCE_DEFAULT,
+  ignoreBuildingId?: string,
+): boolean {
+  for (const b of buildings) {
+    if (!isOrdinaryObstacleBuilding(b)) continue;
+    if (ignoreBuildingId && b.id === ignoreBuildingId) continue;
+    const rect = getBuildingBounds(b);
+    const minX = rect.minX - clearance;
+    const maxX = rect.maxX + clearance;
+    const minZ = rect.minZ - clearance;
+    const maxZ = rect.maxZ + clearance;
+    if (!segmentIntersectsRect(ax, az, bx, bz, minX, maxX, minZ, maxZ)) continue;
+
+    // Allow a point already inside the padded margin to step outward without deadlocking
+    const aInside = ax > minX && ax < maxX && az > minZ && az < maxZ;
+    if (aInside) {
+      const dStart = distance2D(ax, az, b.x, b.z);
+      const dEnd = distance2D(bx, bz, b.x, b.z);
+      if (dEnd >= dStart) continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+export function resolveNonWallBuildingPush(
+  x: number,
+  z: number,
+  radius: number,
+  buildings: BuildingData[],
+  ignoreBuildingId?: string,
+): { x: number; z: number } {
+  let px = x;
+  let pz = z;
+
+  for (let pass = 0; pass < 2; pass++) {
+    let adjusted = false;
+    for (const b of buildings) {
+      if (!isOrdinaryObstacleBuilding(b)) continue;
+      if (ignoreBuildingId && b.id === ignoreBuildingId) continue;
+      const rect = getBuildingBounds(b);
+      const minX = rect.minX - radius;
+      const maxX = rect.maxX + radius;
+      const minZ = rect.minZ - radius;
+      const maxZ = rect.maxZ + radius;
+      if (px > minX && px < maxX && pz > minZ && pz < maxZ) {
+        const pushLeft = px - minX;
+        const pushRight = maxX - px;
+        const pushTop = pz - minZ;
+        const pushBottom = maxZ - pz;
+        const minPush = Math.min(pushLeft, pushRight, pushTop, pushBottom);
+        if (minPush === pushLeft) px = minX;
+        else if (minPush === pushRight) px = maxX;
+        else if (minPush === pushTop) pz = minZ;
+        else pz = maxZ;
+        adjusted = true;
+      }
+    }
+    if (!adjusted) break;
+  }
+
+  return {
+    x: Math.max(-27.2, Math.min(27.2, px)),
+    z: Math.max(-27.2, Math.min(27.2, pz)),
+  };
+}
+
+function findNearestWalkableCell(
+  gx: number,
+  gz: number,
+  blocked: Uint8Array,
+  tieRefX: number,
+  tieRefZ: number,
+): { gx: number; gz: number } | null {
+  if (
+    gx >= GRID_MIN &&
+    gx <= GRID_MAX &&
+    gz >= GRID_MIN &&
+    gz <= GRID_MAX &&
+    blocked[navCellIndex(gx, gz)] === 0
+  ) {
+    return { gx, gz };
+  }
+
+  const originCenter = gridToWorldCenter(gx, gz, 1);
+  let best: { gx: number; gz: number } | null = null;
+  let bestScore = Infinity;
+
+  for (let radius = 1; radius <= 8; radius++) {
+    for (let dx = -radius; dx <= radius; dx++) {
+      for (let dz = -radius; dz <= radius; dz++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== radius) continue;
+        const cx = gx + dx;
+        const cz = gz + dz;
+        if (cx < GRID_MIN || cx > GRID_MAX || cz < GRID_MIN || cz > GRID_MAX) continue;
+        if (blocked[navCellIndex(cx, cz)] !== 0) continue;
+        const pos = gridToWorldCenter(cx, cz, 1);
+        const score =
+          distance2D(pos.x, pos.z, originCenter.x, originCenter.z) +
+          distance2D(pos.x, pos.z, tieRefX, tieRefZ) * 0.15;
+        if (score < bestScore) {
+          bestScore = score;
+          best = { gx: cx, gz: cz };
+        }
+      }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+const ASTAR_DIRS: ReadonlyArray<[number, number, number]> = [
+  [1, 0, 1],
+  [-1, 0, 1],
+  [0, 1, 1],
+  [0, -1, 1],
+  [1, 1, Math.SQRT2],
+  [1, -1, Math.SQRT2],
+  [-1, 1, Math.SQRT2],
+  [-1, -1, Math.SQRT2],
+];
+
+/**
+ * Lightweight 8-directional grid A* for friendly workers and students.
+ * Routes around ordinary solid buildings (castle, tower, barracks, storage, outpost)
+ * while treating walls as non-blocking for friendly navigation.
+ */
+export function findFriendlyPath(
+  startX: number,
+  startZ: number,
+  goalX: number,
+  goalZ: number,
+  buildings: BuildingData[],
+  options?: { clearance?: number; ignoreGoalBuildingId?: string },
+): Array<{ x: number; z: number }> {
+  const clearance = options?.clearance ?? NAV_CLEARANCE_DEFAULT;
+  const ignoreGoalBuildingId = options?.ignoreGoalBuildingId;
+
+  if (hasClearFriendlyLine(startX, startZ, goalX, goalZ, buildings, clearance, ignoreGoalBuildingId)) {
+    return [{ x: goalX, z: goalZ }];
+  }
+
+  const blocked = buildFriendlyBlockedMask(buildings);
+  const rawStart = worldToGrid(startX, startZ, 1);
+  const rawGoal = worldToGrid(goalX, goalZ, 1);
+  const startCell = findNearestWalkableCell(
+    clampGridCoord(rawStart.gridX),
+    clampGridCoord(rawStart.gridZ),
+    blocked,
+    goalX,
+    goalZ,
+  );
+  const goalCell = findNearestWalkableCell(
+    clampGridCoord(rawGoal.gridX),
+    clampGridCoord(rawGoal.gridZ),
+    blocked,
+    startX,
+    startZ,
+  );
+
+  if (!startCell || !goalCell) {
+    return [{ x: goalX, z: goalZ }];
+  }
+
+  const totalCells = NAV_GRID_DIM * NAV_GRID_DIM;
+  const startIdx = navCellIndex(startCell.gx, startCell.gz);
+  const goalIdx = navCellIndex(goalCell.gx, goalCell.gz);
+  const goalWasBlocked =
+    rawGoal.gridX < GRID_MIN ||
+    rawGoal.gridX > GRID_MAX ||
+    rawGoal.gridZ < GRID_MIN ||
+    rawGoal.gridZ > GRID_MAX ||
+    blocked[navCellIndex(rawGoal.gridX, rawGoal.gridZ)] === 1;
+
+  if (startIdx === goalIdx) {
+    if (!goalWasBlocked) return [{ x: goalX, z: goalZ }];
+    return [gridToWorldCenter(goalCell.gx, goalCell.gz, 1)];
+  }
+
+  const gScore = new Float64Array(totalCells);
+  gScore.fill(Infinity);
+  const fScore = new Float64Array(totalCells);
+  fScore.fill(Infinity);
+  const cameFrom = new Int32Array(totalCells);
+  cameFrom.fill(-1);
+  const closed = new Uint8Array(totalCells);
+  const inOpen = new Uint8Array(totalCells);
+
+  const octile = (ax: number, az: number, bx: number, bz: number): number => {
+    const dx = Math.abs(bx - ax);
+    const dz = Math.abs(bz - az);
+    return dx + dz + (Math.SQRT2 - 2) * Math.min(dx, dz);
+  };
+
+  gScore[startIdx] = 0;
+  fScore[startIdx] = octile(startCell.gx, startCell.gz, goalCell.gx, goalCell.gz);
+  const open: number[] = [startIdx];
+  inOpen[startIdx] = 1;
+
+  let bestPartialIdx = startIdx;
+  let bestPartialH = fScore[startIdx];
+
+  while (open.length > 0) {
+    let bestPos = 0;
+    let current = open[0]!;
+    let lowestF = fScore[current]!;
+    for (let i = 1; i < open.length; i++) {
+      const candidate = open[i]!;
+      const cf = fScore[candidate]!;
+      if (cf < lowestF) {
+        lowestF = cf;
+        current = candidate;
+        bestPos = i;
+      }
+    }
+
+    if (current === goalIdx) {
+      bestPartialIdx = current;
+      break;
+    }
+
+    // Pop selected node
+    const last = open.pop()!;
+    if (bestPos < open.length) {
+      open[bestPos] = last;
+    }
+    inOpen[current] = 0;
+    closed[current] = 1;
+
+    const cgx = (current % NAV_GRID_DIM) + GRID_MIN;
+    const cgz = Math.floor(current / NAV_GRID_DIM) + GRID_MIN;
+    const hNow = octile(cgx, cgz, goalCell.gx, goalCell.gz);
+    if (hNow < bestPartialH) {
+      bestPartialH = hNow;
+      bestPartialIdx = current;
+    }
+
+    for (const [dx, dz, stepCost] of ASTAR_DIRS) {
+      const ngx = cgx + dx;
+      const ngz = cgz + dz;
+      if (ngx < GRID_MIN || ngx > GRID_MAX || ngz < GRID_MIN || ngz > GRID_MAX) continue;
+      const nIdx = navCellIndex(ngx, ngz);
+      if (closed[nIdx] === 1 || blocked[nIdx] === 1) continue;
+
+      // Prevent clipping diagonally across ordinary building corners
+      if (dx !== 0 && dz !== 0) {
+        if (blocked[navCellIndex(cgx + dx, cgz)] === 1 || blocked[navCellIndex(cgx, cgz + dz)] === 1) {
+          continue;
+        }
+      }
+
+      const tentativeG = gScore[current]! + stepCost;
+      if (tentativeG < gScore[nIdx]!) {
+        cameFrom[nIdx] = current;
+        gScore[nIdx] = tentativeG;
+        fScore[nIdx] = tentativeG + octile(ngx, ngz, goalCell.gx, goalCell.gz);
+        if (inOpen[nIdx] === 0) {
+          open.push(nIdx);
+          inOpen[nIdx] = 1;
+        }
+      }
+    }
+  }
+
+  // Reconstruct raw path from start to goal (or closest reachable node)
+  const rawPoints: Array<{ x: number; z: number }> = [];
+  let trace = closed[goalIdx] === 1 || bestPartialIdx === goalIdx ? goalIdx : bestPartialIdx;
+  while (trace !== -1 && trace !== startIdx) {
+    const gx = (trace % NAV_GRID_DIM) + GRID_MIN;
+    const gz = Math.floor(trace / NAV_GRID_DIM) + GRID_MIN;
+    rawPoints.push(gridToWorldCenter(gx, gz, 1));
+    trace = cameFrom[trace]!;
+  }
+  rawPoints.reverse();
+
+  if (rawPoints.length === 0) {
+    const startCenter = gridToWorldCenter(startCell.gx, startCell.gz, 1);
+    return !goalWasBlocked ? [{ x: goalX, z: goalZ }] : [startCenter];
+  }
+
+  if (!goalWasBlocked && bestPartialIdx === goalIdx) {
+    rawPoints[rawPoints.length - 1] = { x: goalX, z: goalZ };
+  }
+
+  // String-pull smoothing using exact line-of-sight against ordinary buildings
+  const smoothed: Array<{ x: number; z: number }> = [];
+  let anchorX = startX;
+  let anchorZ = startZ;
+  let idx = 0;
+
+  while (idx < rawPoints.length) {
+    let farthest = idx;
+    for (let j = rawPoints.length - 1; j > idx; j--) {
+      const pt = rawPoints[j]!;
+      if (hasClearFriendlyLine(anchorX, anchorZ, pt.x, pt.z, buildings, clearance, ignoreGoalBuildingId)) {
+        farthest = j;
+        break;
+      }
+    }
+    const chosen = rawPoints[farthest]!;
+    smoothed.push(chosen);
+    anchorX = chosen.x;
+    anchorZ = chosen.z;
+    idx = farthest + 1;
+  }
+
+  return smoothed;
 }
 
 /**

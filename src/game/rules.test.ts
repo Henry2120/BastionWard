@@ -3,21 +3,37 @@ import assert from 'node:assert/strict';
 import {
   addResources,
   canAfford,
+  canDismantleBuilding,
   canPlaceBuilding,
   createInitialMap,
   createEnemyUnit,
   createSoldierUnit,
   deductCost,
   deserializeGameState,
+  dismantleBuildingInState,
+  distanceToBuildingEdge,
   findBlockingBuilding,
+  findFriendlyPath,
   gridToWorldCenter,
+  hasClearFriendlyLine,
   INFINITE_RESOURCES_ENABLED,
   isCastleBreached,
+  isOrdinaryObstacleBuilding,
+  refundBuildingCost,
+  resolveNonWallBuildingPush,
   selectSoldierTarget,
   serializeGameState,
   upgradeCastleBuilding,
+  worldToGrid,
 } from './rules';
-import { BUILDING_DEFS, CASTLE_TIERS, SOLDIER_RECRUIT_COST, STARTING_RESOURCES } from './types';
+import {
+  BUILDING_DEFS,
+  BuildingData,
+  BuildingKind,
+  CASTLE_TIERS,
+  SOLDIER_RECRUIT_COST,
+  STARTING_RESOURCES,
+} from './types';
 
 test('seeded map generation is deterministic and varies across seeds', () => {
   const mapA1 = createInitialMap(101);
@@ -205,4 +221,176 @@ test('versioned save/load round-trip preserves state and rejects mismatched vers
 
   const badVersion = raw.replace('"version":1', '"version":999');
   assert.equal(deserializeGameState(badVersion), null);
+});
+
+function makeTestBuilding(
+  id: string,
+  kind: BuildingKind,
+  gridX: number,
+  gridZ: number,
+): BuildingData {
+  const def = BUILDING_DEFS[kind];
+  const pos = gridToWorldCenter(gridX, gridZ, def.footprint);
+  return {
+    id,
+    kind,
+    gridX,
+    gridZ,
+    footprint: def.footprint,
+    x: pos.x,
+    z: pos.z,
+    hp: def.maxHp,
+    maxHp: def.maxHp,
+    level: 1,
+    attackTimer: 0,
+    hitFlash: 0,
+  };
+}
+
+test('dismantling refunds 100% cost once for every non-castle structure and protects the castle', () => {
+  const map = createInitialMap(17);
+  const castle = map.buildings[0]!;
+  const kinds: BuildingKind[] = ['wall', 'tower', 'barracks', 'storage', 'outpost'];
+
+  // Main Castle can never be dismantled
+  assert.equal(canDismantleBuilding(castle), false);
+  const castleAttempt = dismantleBuildingInState(map.buildings, STARTING_RESOURCES, castle.id);
+  assert.equal(castleAttempt.dismantled, false);
+  assert.equal(castleAttempt.removed, null);
+  assert.equal(castleAttempt.nextBuildings.length, map.buildings.length);
+  assert.deepEqual(castleAttempt.nextResources, STARTING_RESOURCES);
+
+  for (const kind of kinds) {
+    const b = makeTestBuilding(`b_${kind}`, kind, 4, 4);
+    assert.equal(canDismantleBuilding(b), true);
+
+    const startPool = { wood: 100, iron: 50, gold: 25 };
+    const expectedRefund = refundBuildingCost(startPool, kind);
+    const cost = BUILDING_DEFS[kind].cost;
+    assert.deepEqual(expectedRefund, {
+      wood: startPool.wood + cost.wood,
+      iron: startPool.iron + cost.iron,
+      gold: startPool.gold + cost.gold,
+    });
+
+    const first = dismantleBuildingInState([castle, b], startPool, b.id);
+    assert.equal(first.dismantled, true);
+    assert.equal(first.removed?.id, b.id);
+    assert.equal(first.nextBuildings.length, 1);
+    assert.equal(first.nextBuildings[0]?.id, castle.id);
+    assert.deepEqual(first.nextResources, expectedRefund);
+
+    // Repeating dismantle on same id refunds nothing extra
+    const second = dismantleBuildingInState(first.nextBuildings, first.nextResources, b.id);
+    assert.equal(second.dismantled, false);
+    assert.equal(second.removed, null);
+    assert.deepEqual(second.nextResources, expectedRefund);
+
+    // Destroyed buildings (hp <= 0) cannot be dismantled for refunds
+    const wrecked = { ...b, hp: 0 };
+    assert.equal(canDismantleBuilding(wrecked), false);
+    const wreckedAttempt = dismantleBuildingInState([castle, wrecked], startPool, wrecked.id);
+    assert.equal(wreckedAttempt.dismantled, false);
+    assert.deepEqual(wreckedAttempt.nextResources, startPool);
+  }
+});
+
+test('friendly navigation routes around ordinary buildings and reaches the opposite side', () => {
+  const barracks = makeTestBuilding('barracks_1', 'barracks', 0, 3);
+  const start = { x: barracks.x, z: barracks.z - 4 };
+  const goal = { x: barracks.x, z: barracks.z + 4 };
+
+  assert.equal(isOrdinaryObstacleBuilding(barracks), true);
+  assert.equal(hasClearFriendlyLine(start.x, start.z, goal.x, goal.z, [barracks]), false);
+
+  const path = findFriendlyPath(start.x, start.z, goal.x, goal.z, [barracks]);
+  assert.ok(path.length >= 2);
+  assert.deepEqual(path[path.length - 1], goal);
+
+  let prev = start;
+  for (const pt of path) {
+    assert.equal(
+      hasClearFriendlyLine(prev.x, prev.z, pt.x, pt.z, [barracks]),
+      true,
+      `segment (${prev.x},${prev.z}) -> (${pt.x},${pt.z}) should stay clear of barracks`,
+    );
+    prev = pt;
+  }
+
+  // Goal inside a drop-off building center resolves to a walkable exterior cell
+  const storage = makeTestBuilding('storage_1', 'storage', 4, 2);
+  const dropPath = findFriendlyPath(0, 0, storage.x, storage.z, [storage]);
+  assert.ok(dropPath.length >= 1);
+  const dropEnd = dropPath[dropPath.length - 1]!;
+  const endGrid = worldToGrid(dropEnd.x, dropEnd.z, 1);
+  assert.ok(
+    endGrid.gridX < storage.gridX ||
+      endGrid.gridX >= storage.gridX + storage.footprint ||
+      endGrid.gridZ < storage.gridZ ||
+      endGrid.gridZ >= storage.gridZ + storage.footprint,
+  );
+});
+
+test('walls are excluded from friendly detouring while still blocking enemies', () => {
+  const wall = makeTestBuilding('wall_nav', 'wall', 0, 3);
+  const start = { x: wall.x, z: wall.z - 3 };
+  const goal = { x: wall.x, z: wall.z + 3 };
+
+  assert.equal(isOrdinaryObstacleBuilding(wall), false);
+  assert.equal(hasClearFriendlyLine(start.x, start.z, goal.x, goal.z, [wall]), true);
+  assert.deepEqual(findFriendlyPath(start.x, start.z, goal.x, goal.z, [wall]), [goal]);
+
+  // Friendly push-out ignores walls, yet ejects points inside ordinary buildings
+  const pushedWall = resolveNonWallBuildingPush(wall.x, wall.z, 0.35, [wall]);
+  assert.deepEqual(pushedWall, { x: wall.x, z: wall.z });
+
+  const tower = makeTestBuilding('tower_nav', 'tower', 3, 3);
+  const pushedTower = resolveNonWallBuildingPush(tower.x, tower.z, 0.35, [tower]);
+  assert.ok(distanceToBuildingEdge(pushedTower.x, pushedTower.z, tower) >= 0.34);
+
+  // Enemy wall blocking remains intact
+  const enemy = createEnemyUnit('e_wall', 'raider', 'south', wall.x);
+  enemy.x = wall.x;
+  enemy.z = wall.z + 1.2;
+  assert.equal(findBlockingBuilding(enemy.x, enemy.z, wall.x, wall.z + 0.8, 0.55, [wall])?.id, wall.id);
+});
+
+test('student manual chase, attack-location, and assisted engage remain intact', () => {
+  const student = createSoldierUnit('s_combat', 'Hina (Dress)', 'hina__dress', 0, 6);
+  const enemy = createEnemyUnit('e_combat', 'raider', 'south', 0);
+  enemy.x = 0;
+  enemy.z = 12;
+
+  // Manual explicit attack chases out-of-range target and engages once inside attackRange
+  student.behaviorMode = 'manual';
+  student.order = 'attack_enemy';
+  student.targetEnemyId = enemy.id;
+  const chase = selectSoldierTarget(student, [enemy]);
+  assert.equal(chase.targetEnemy?.id, enemy.id);
+  assert.deepEqual(chase.moveTo, { x: enemy.x, z: enemy.z });
+  assert.equal(chase.shouldAttack, false);
+
+  enemy.z = 6 + student.attackRange - 0.5;
+  const strike = selectSoldierTarget(student, [enemy]);
+  assert.equal(strike.targetEnemy?.id, enemy.id);
+  assert.equal(strike.shouldAttack, true);
+
+  // Manual attack-location intercepts nearby enemy slightly beyond attack range
+  enemy.z = 6 + student.attackRange + 1.0;
+  student.order = 'attack_location';
+  student.targetEnemyId = null;
+  student.moveTarget = { x: 0, z: 18 };
+  const intercept = selectSoldierTarget(student, [enemy]);
+  assert.equal(intercept.targetEnemy?.id, enemy.id);
+  assert.deepEqual(intercept.moveTo, { x: enemy.x, z: enemy.z });
+  assert.equal(intercept.shouldAttack, false);
+
+  // Assisted mode engages within attackRange
+  student.behaviorMode = 'assisted';
+  student.order = 'defend';
+  enemy.z = 6 + student.attackRange - 0.2;
+  const assistedStrike = selectSoldierTarget(student, [enemy]);
+  assert.equal(assistedStrike.targetEnemy?.id, enemy.id);
+  assert.equal(assistedStrike.shouldAttack, true);
+  assert.equal(assistedStrike.moveTo, null);
 });

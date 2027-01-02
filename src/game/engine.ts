@@ -23,13 +23,19 @@ import {
   createSeededRng,
   createSoldierUnit,
   deductCost,
+  dismantleBuildingInState,
   distance2D,
+  distanceToBuildingEdge,
   findBlockingBuilding,
   findClosestEnemyInRange,
+  findFriendlyPath,
   findNearestDropoff,
   findNearestNode,
   gridToWorldCenter,
+  hasClearFriendlyLine,
   isCastleBreached,
+  isOrdinaryObstacleBuilding,
+  resolveNonWallBuildingPush,
   selectSoldierTarget,
   upgradeCastleBuilding,
   worldToGrid,
@@ -178,6 +184,18 @@ export class FortressEngine {
   private commandMode: 'none' | 'move' | 'attack' | 'defend' | 'gather' = 'none';
   private hoverGrid: { gridX: number; gridZ: number } | null = null;
   private notifications: NotificationItem[] = [];
+  private navVersion = 1;
+  private unitNavPaths = new Map<
+    string,
+    {
+      goalX: number;
+      goalZ: number;
+      navVersion: number;
+      waypoints: Array<{ x: number; z: number }>;
+      lastGoalDist: number;
+      stallTime: number;
+    }
+  >();
 
   // Loop & timing
   private disposed = false;
@@ -205,7 +223,7 @@ export class FortressEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.04;
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(width, height);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
@@ -216,9 +234,9 @@ export class FortressEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    const skyColor = new THREE.Color(0xb8cde0);
+    const skyColor = new THREE.Color(0xc3d6e5);
     this.scene.background = skyColor;
-    this.scene.fog = new THREE.Fog(skyColor, 85, 165);
+    this.scene.fog = new THREE.Fog(skyColor, 68, 162);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -284,112 +302,385 @@ export class FortressEngine {
   }
 
   private setupLighting(): void {
-    const hemi = new THREE.HemisphereLight(0xaad2f5, 0x3b4d32, 0.85);
+    const hemi = new THREE.HemisphereLight(0xb8dbf7, 0x3b4f30, 0.9);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xfff0d4, 1.85);
-    sun.position.set(32, 46, 26);
+    const sun = new THREE.DirectionalLight(0xffeed0, 2.1);
+    sun.position.set(34, 48, 28);
     if (!this.isSoftwareGl) {
       sun.castShadow = true;
-      sun.shadow.mapSize.width = 1024;
-      sun.shadow.mapSize.height = 1024;
-      sun.shadow.camera.near = 5;
-      sun.shadow.camera.far = 120;
-      const d = 34;
+      sun.shadow.mapSize.width = 2048;
+      sun.shadow.mapSize.height = 2048;
+      sun.shadow.camera.near = 6;
+      sun.shadow.camera.far = 128;
+      const d = 35;
       sun.shadow.camera.left = -d;
       sun.shadow.camera.right = d;
       sun.shadow.camera.top = d;
       sun.shadow.camera.bottom = -d;
-      sun.shadow.bias = -0.0005;
-      sun.shadow.normalBias = 0.02;
+      sun.shadow.bias = -0.0004;
+      sun.shadow.normalBias = 0.035;
     }
     this.scene.add(sun);
 
-    const rim = new THREE.DirectionalLight(0xc2dcff, 0.48);
-    rim.position.set(-28, 22, -30);
+    const rim = new THREE.DirectionalLight(0xbdd7f2, 0.45);
+    rim.position.set(-30, 24, -32);
     this.scene.add(rim);
   }
 
   private setupEnvironment(): void {
-    // Extended meadow ground beyond playable area so the world never sits in a void
+    const rng = createSeededRng(777);
+
+    // 1. Sculpted terrain: flat y=0 inside playable 56x56 grid, rolling foothills outside
+    const groundGeo = new THREE.PlaneGeometry(230, 230, 64, 64);
+    groundGeo.rotateX(-Math.PI / 2);
+    const posAttr = groundGeo.attributes.position as THREE.BufferAttribute;
+    const colors = new Float32Array(posAttr.count * 3);
+    const colTmp = new THREE.Color();
+
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const z = posAttr.getZ(i);
+      const edgeDist = Math.max(Math.abs(x), Math.abs(z));
+      const inApproachLane = Math.abs(x) < 6.5 || Math.abs(z) < 6.5;
+
+      let y = 0;
+      if (edgeDist > 30) {
+        const t = THREE.MathUtils.smoothstep(edgeDist, 30, 74);
+        const ridge =
+          Math.sin(x * 0.065) * Math.cos(z * 0.062) * 3.8 +
+          Math.sin((x + z) * 0.04) * 2.4 +
+          Math.cos(x * 0.13 - z * 0.11) * 1.1;
+        const laneDamp = inApproachLane ? THREE.MathUtils.smoothstep(Math.min(Math.abs(x), Math.abs(z)), 2.5, 9.5) * 0.8 + 0.2 : 1.0;
+        y = Math.max(0, (2.2 + ridge) * t * laneDamp);
+        posAttr.setY(i, y);
+      }
+
+      // Natural vertex color blending: sunlit meadow -> forest edge -> hillside turf/slate
+      const patch = Math.sin(x * 0.14) * Math.cos(z * 0.14) * 0.5 + 0.5;
+      if (y > 2.8) {
+        colTmp.setRGB(0.66, 0.7, 0.62);
+      } else if (edgeDist > 30) {
+        colTmp.setRGB(0.76 - patch * 0.08, 0.84 - patch * 0.05, 0.74 - patch * 0.06);
+      } else {
+        // Subtle organic variation across the flat playable basin
+        const meadowShift = patch * 0.08;
+        colTmp.setRGB(0.95 - meadowShift * 0.5, 0.99 - meadowShift * 0.15, 0.92 - meadowShift * 0.45);
+      }
+      colors[i * 3] = colTmp.r;
+      colors[i * 3 + 1] = colTmp.g;
+      colors[i * 3 + 2] = colTmp.b;
+    }
+    groundGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    groundGeo.computeVertexNormals();
+
     const outerGround = new THREE.Mesh(
-      new THREE.PlaneGeometry(220, 220),
+      groundGeo,
       new THREE.MeshStandardMaterial({
         color: 0xffffff,
+        vertexColors: true,
         map: this.textures.grassMap,
         bumpMap: this.textures.grassBump,
-        bumpScale: 0.08,
-        roughness: 0.94,
+        bumpScale: 0.09,
+        roughnessMap: this.textures.grassRough,
+        roughness: 0.96,
         metalness: 0.0,
       }),
     );
-    outerGround.rotation.x = -Math.PI / 2;
     outerGround.receiveShadow = true;
     this.worldGroup.add(outerGround);
 
-    // Central courtyard dirt plaza
-    const plaza = new THREE.Mesh(
-      new THREE.CircleGeometry(6.2, 24),
+    // 2. Layered packed-earth apron + cardinal approach roads (guides sightlines without blocking play)
+    const dirtMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.textures.dirtMap,
+      bumpMap: this.textures.dirtBump,
+      bumpScale: 0.05,
+      roughness: 0.95,
+      metalness: 0.0,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+    });
+
+    const outerPlaza = new THREE.Mesh(new THREE.CircleGeometry(7.2, 32), dirtMat);
+    outerPlaza.rotation.x = -Math.PI / 2;
+    outerPlaza.position.y = 0.008;
+    outerPlaza.receiveShadow = true;
+    this.worldGroup.add(outerPlaza);
+
+    const roadLen = 40;
+    const roadWidth = 3.2;
+    const roadGeo = new THREE.PlaneGeometry(roadWidth, roadLen);
+    for (const [rx, rz, rot] of [
+      [0, -(roadLen / 2 + 5.6), 0],
+      [0, roadLen / 2 + 5.6, 0],
+      [roadLen / 2 + 5.6, 0, Math.PI / 2],
+      [-(roadLen / 2 + 5.6), 0, Math.PI / 2],
+    ] as const) {
+      const road = new THREE.Mesh(roadGeo, dirtMat);
+      road.rotation.x = -Math.PI / 2;
+      road.rotation.z = rot;
+      road.position.set(rx, 0.007, rz);
+      road.receiveShadow = true;
+      this.worldGroup.add(road);
+    }
+
+    // Inner cobblestone castle courtyard + stone curb ring
+    const cobblePlaza = new THREE.Mesh(
+      new THREE.CircleGeometry(4.5, 28),
       new THREE.MeshStandardMaterial({
-        color: 0x8b7355,
-        roughness: 0.95,
-        metalness: 0.0,
+        color: 0xffffff,
+        map: this.textures.cobbleMap,
+        bumpMap: this.textures.cobbleBump,
+        bumpScale: 0.06,
+        roughness: 0.88,
+        metalness: 0.04,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
       }),
     );
-    plaza.rotation.x = -Math.PI / 2;
-    plaza.position.y = 0.015;
-    plaza.receiveShadow = true;
-    this.worldGroup.add(plaza);
+    cobblePlaza.rotation.x = -Math.PI / 2;
+    cobblePlaza.position.y = 0.015;
+    cobblePlaza.receiveShadow = true;
+    this.worldGroup.add(cobblePlaza);
 
-    // Subtle playable grid overlay (56x56 world units = 28x28 cells)
+    const curbGeo = new THREE.BoxGeometry(0.65, 0.09, 0.28);
+    const curbCount = 24;
+    const curbInst = new THREE.InstancedMesh(curbGeo, this.mats.stone, curbCount);
+    curbInst.receiveShadow = true;
+    const dummy = new THREE.Object3D();
+    let curbIdx = 0;
+    for (let i = 0; i < curbCount; i++) {
+      const angle = (i / curbCount) * Math.PI * 2;
+      // Leave clean breaks at the 4 cardinal paths
+      if (Math.abs(Math.cos(angle)) > 0.92 || Math.abs(Math.sin(angle)) > 0.92) {
+        dummy.position.set(0, -5, 0);
+        dummy.scale.setScalar(0.001);
+      } else {
+        dummy.position.set(Math.cos(angle) * 4.5, 0.04, Math.sin(angle) * 4.5);
+        dummy.rotation.set(0, -angle + Math.PI / 2, 0);
+        dummy.scale.setScalar(1);
+      }
+      dummy.updateMatrix();
+      curbInst.setMatrixAt(curbIdx++, dummy.matrix);
+    }
+    curbInst.computeBoundingSphere();
+    this.worldGroup.add(curbInst);
+
+    // 3. Subtle playable grid overlay (refined opacity so world reads naturally)
     const gridHelper = new THREE.GridHelper(56, 28, 0x263829, 0x263829);
-    gridHelper.position.y = 0.025;
+    gridHelper.position.y = 0.022;
     const gridMat = gridHelper.material as THREE.Material;
     gridMat.transparent = true;
-    gridMat.opacity = 0.16;
+    gridMat.opacity = 0.09;
     gridMat.depthWrite = false;
     this.worldGroup.add(gridHelper);
 
-    // Playable perimeter boundary markers (low stone corner cairns, leaving approach lanes open)
-    const borderMat = new THREE.MeshStandardMaterial({
-      color: 0x3b5835,
+    // 4. Instanced grass tufts across playable meadow & outer verge (low draw call cost)
+    const tuftGeo = new THREE.ConeGeometry(0.11, 0.34, 4);
+    tuftGeo.translate(0, 0.17, 0);
+    const tuftMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
       roughness: 0.92,
       metalness: 0.0,
     });
-    const borderTreeCount = 72;
-    const trunkGeo = new THREE.CylinderGeometry(0.22, 0.3, 1.4, 6);
-    const crownGeo = new THREE.ConeGeometry(1.15, 2.8, 7);
+    const tuftCount = 340;
+    const tuftInst = new THREE.InstancedMesh(tuftGeo, tuftMat, tuftCount);
+    tuftInst.receiveShadow = true;
+    const tuftCol = new THREE.Color();
+    for (let i = 0; i < tuftCount; i++) {
+      let x = (rng() - 0.5) * 62;
+      let z = (rng() - 0.5) * 62;
+      // Keep plaza and cardinal approach roads clear
+      if (Math.hypot(x, z) < 7.6 || Math.abs(x) < 2.4 || Math.abs(z) < 2.4) {
+        const angle = rng() * Math.PI * 2;
+        const r = 10 + rng() * 20;
+        x = Math.cos(angle) * r;
+        z = Math.sin(angle) * r;
+      }
+      const s = 0.7 + rng() * 0.75;
+      dummy.position.set(x, 0, z);
+      dummy.rotation.set((rng() - 0.5) * 0.2, rng() * Math.PI * 2, (rng() - 0.5) * 0.2);
+      dummy.scale.set(s, s * (0.75 + rng() * 0.65), s);
+      dummy.updateMatrix();
+      tuftInst.setMatrixAt(i, dummy.matrix);
+      tuftCol.setHSL(0.26 + (rng() - 0.5) * 0.04, 0.34 + rng() * 0.12, 0.28 + rng() * 0.12);
+      tuftInst.setColorAt(i, tuftCol);
+    }
+    tuftInst.instanceColor!.needsUpdate = true;
+    tuftInst.computeBoundingSphere();
+    this.worldGroup.add(tuftInst);
+
+    // 5. Subtle wildflower clusters
+    const flowerGeo = new THREE.DodecahedronGeometry(0.065, 0);
+    const flowerMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.78, metalness: 0 });
+    const flowerCount = 110;
+    const flowerInst = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
+    const fColors = [0xf2e7c3, 0xe8c468, 0xc3d9ef, 0xe8b8be];
+    for (let i = 0; i < flowerCount; i++) {
+      const a = rng() * Math.PI * 2;
+      const r = 8.5 + rng() * 20;
+      const x = Math.cos(a) * r;
+      const z = Math.sin(a) * r;
+      dummy.position.set(x, 0.09, z);
+      dummy.rotation.set(0, rng() * Math.PI, 0);
+      dummy.scale.setScalar(0.75 + rng() * 0.65);
+      dummy.updateMatrix();
+      flowerInst.setMatrixAt(i, dummy.matrix);
+      flowerInst.setColorAt(i, colTmp.setHex(fColors[i % fColors.length]!));
+    }
+    flowerInst.instanceColor!.needsUpdate = true;
+    flowerInst.computeBoundingSphere();
+    this.worldGroup.add(flowerInst);
+
+    // 6. Instanced perimeter boulders & mossy stones
+    const rockGeo = new THREE.DodecahedronGeometry(0.55, 0);
+    const rockMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.textures.stoneDarkMap,
+      bumpMap: this.textures.stoneBump,
+      bumpScale: 0.07,
+      roughness: 0.9,
+      metalness: 0.04,
+    });
+    const rockCount = 72;
+    const rockInst = new THREE.InstancedMesh(rockGeo, rockMat, rockCount);
+    rockInst.castShadow = !this.isSoftwareGl;
+    rockInst.receiveShadow = true;
+    for (let i = 0; i < rockCount; i++) {
+      const a = (i / rockCount) * Math.PI * 2 + (rng() - 0.5) * 0.25;
+      const inLane = Math.abs(Math.cos(a)) > 0.94 || Math.abs(Math.sin(a)) > 0.94;
+      const dist = inLane ? 36 + rng() * 14 : 29.5 + rng() * 16;
+      const s = 0.55 + rng() * 1.15;
+      dummy.position.set(Math.cos(a) * dist, s * 0.24, Math.sin(a) * dist);
+      dummy.rotation.set(rng() * 0.5, rng() * Math.PI * 2, rng() * 0.4);
+      dummy.scale.set(s * (0.9 + rng() * 0.4), s * 0.68, s * (0.85 + rng() * 0.35));
+      dummy.updateMatrix();
+      rockInst.setMatrixAt(i, dummy.matrix);
+      const tone = 0.72 + rng() * 0.28;
+      rockInst.setColorAt(i, colTmp.setRGB(tone, tone * 0.99, tone * 0.96));
+    }
+    rockInst.instanceColor!.needsUpdate = true;
+    rockInst.computeBoundingSphere();
+    this.worldGroup.add(rockInst);
+
+    // 7. Instanced perimeter shrubs / undergrowth
+    const bushGeo = new THREE.DodecahedronGeometry(0.62, 1);
+    const bushMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.92,
+      metalness: 0.0,
+    });
+    const bushCount = 84;
+    const bushInst = new THREE.InstancedMesh(bushGeo, bushMat, bushCount);
+    bushInst.castShadow = !this.isSoftwareGl;
+    bushInst.receiveShadow = true;
+    for (let i = 0; i < bushCount; i++) {
+      const a = (i / bushCount) * Math.PI * 2 + (rng() - 0.5) * 0.2;
+      const inLane = Math.abs(Math.cos(a)) > 0.93 || Math.abs(Math.sin(a)) > 0.93;
+      const dist = inLane ? 38 + rng() * 12 : 29.8 + rng() * 13;
+      const s = 0.7 + rng() * 0.75;
+      dummy.position.set(Math.cos(a) * dist, s * 0.32, Math.sin(a) * dist);
+      dummy.rotation.set(0, rng() * Math.PI * 2, 0);
+      dummy.scale.set(s * 1.15, s * 0.72, s);
+      dummy.updateMatrix();
+      bushInst.setMatrixAt(i, dummy.matrix);
+      colTmp.setHSL(0.27 + (rng() - 0.5) * 0.05, 0.32 + rng() * 0.1, 0.22 + rng() * 0.09);
+      bushInst.setColorAt(i, colTmp);
+    }
+    bushInst.instanceColor!.needsUpdate = true;
+    bushInst.computeBoundingSphere();
+    this.worldGroup.add(bushInst);
+
+    // 8. Rich multi-tiered perimeter conifer forest leaving cardinal lanes open
+    const borderTreeCount = 108;
+    const trunkGeo = new THREE.CylinderGeometry(0.18, 0.3, 1.8, 7);
+    const crown1Geo = new THREE.ConeGeometry(1.38, 2.0, 8);
+    const crown2Geo = new THREE.ConeGeometry(1.06, 1.75, 8);
+    const crown3Geo = new THREE.ConeGeometry(0.68, 1.35, 8);
+    const foliageMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.91,
+      metalness: 0.0,
+    });
     const trunkInst = new THREE.InstancedMesh(trunkGeo, this.mats.trunk, borderTreeCount);
-    const crownInst = new THREE.InstancedMesh(crownGeo, borderMat, borderTreeCount);
-    const dummy = new THREE.Object3D();
-    const rng = createSeededRng(777);
-    let idx = 0;
+    const crown1Inst = new THREE.InstancedMesh(crown1Geo, foliageMat, borderTreeCount);
+    const crown2Inst = new THREE.InstancedMesh(crown2Geo, foliageMat, borderTreeCount);
+    const crown3Inst = new THREE.InstancedMesh(crown3Geo, foliageMat, borderTreeCount);
+    trunkInst.castShadow = !this.isSoftwareGl;
+    crown1Inst.castShadow = !this.isSoftwareGl;
+    crown1Inst.receiveShadow = true;
+    crown2Inst.castShadow = !this.isSoftwareGl;
+    crown3Inst.castShadow = !this.isSoftwareGl;
 
     for (let i = 0; i < borderTreeCount; i++) {
-      const angle = (i / borderTreeCount) * Math.PI * 2;
-      // Leave wide natural clearings along the 4 cardinal enemy approach lanes
-      const cos = Math.abs(Math.cos(angle));
-      const sin = Math.abs(Math.sin(angle));
-      const inLane = cos > 0.94 || sin > 0.94;
-      const dist = inLane ? 42 + rng() * 14 : 33 + rng() * 18;
+      const angle = (i / borderTreeCount) * Math.PI * 2 + (rng() - 0.5) * 0.08;
+      const inLane = Math.abs(Math.cos(angle)) > 0.93 || Math.abs(Math.sin(angle)) > 0.93;
+      const dist = inLane ? 43 + rng() * 14 : 31.5 + rng() * 20;
       const x = Math.cos(angle) * dist;
       const z = Math.sin(angle) * dist;
-      const s = 0.85 + rng() * 0.55;
+      const s = 0.82 + rng() * 0.68;
+      const ry = rng() * Math.PI * 2;
+      const hHue = 0.28 + (rng() - 0.5) * 0.05;
+      const hSat = 0.26 + rng() * 0.14;
+      const hLight = 0.2 + rng() * 0.09;
 
-      dummy.position.set(x, 0.7 * s, z);
+      dummy.position.set(x, 0.9 * s, z);
       dummy.scale.set(s, s, s);
-      dummy.rotation.y = rng() * Math.PI * 2;
+      dummy.rotation.set(0, ry, 0);
       dummy.updateMatrix();
-      trunkInst.setMatrixAt(idx, dummy.matrix);
+      trunkInst.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(x, 2.2 * s, z);
+      dummy.position.set(x, 2.05 * s, z);
+      dummy.rotation.set(0, ry + 0.2, 0);
       dummy.updateMatrix();
-      crownInst.setMatrixAt(idx, dummy.matrix);
-      idx++;
+      crown1Inst.setMatrixAt(i, dummy.matrix);
+      crown1Inst.setColorAt(i, colTmp.setHSL(hHue, hSat, hLight * 0.92));
+
+      dummy.position.set(x, 3.05 * s, z);
+      dummy.rotation.set(0, ry + 1.1, 0);
+      dummy.updateMatrix();
+      crown2Inst.setMatrixAt(i, dummy.matrix);
+      crown2Inst.setColorAt(i, colTmp.setHSL(hHue, hSat, hLight * 1.05));
+
+      dummy.position.set(x, 3.92 * s, z);
+      dummy.rotation.set(0, ry + 2.0, 0);
+      dummy.updateMatrix();
+      crown3Inst.setMatrixAt(i, dummy.matrix);
+      crown3Inst.setColorAt(i, colTmp.setHSL(hHue, hSat, hLight * 1.16));
     }
+    crown1Inst.instanceColor!.needsUpdate = true;
+    crown2Inst.instanceColor!.needsUpdate = true;
+    crown3Inst.instanceColor!.needsUpdate = true;
     trunkInst.computeBoundingSphere();
-    crownInst.computeBoundingSphere();
-    this.worldGroup.add(trunkInst, crownInst);
+    crown1Inst.computeBoundingSphere();
+    crown2Inst.computeBoundingSphere();
+    crown3Inst.computeBoundingSphere();
+    this.worldGroup.add(trunkInst, crown1Inst, crown2Inst, crown3Inst);
+
+    // 9. Low stone waymarkers framing the 4 cardinal approach lanes outside playable border
+    const markerGeo = new THREE.BoxGeometry(0.62, 1.05, 0.62);
+    const capGeo = new THREE.BoxGeometry(0.76, 0.16, 0.76);
+    const markerPositions: Array<[number, number]> = [
+      [-3.1, -29.2],
+      [3.1, -29.2],
+      [-3.1, 29.2],
+      [3.1, 29.2],
+      [-29.2, -3.1],
+      [-29.2, 3.1],
+      [29.2, -3.1],
+      [29.2, 3.1],
+    ];
+    for (const [mx, mz] of markerPositions) {
+      const pillar = new THREE.Mesh(markerGeo, this.mats.stone);
+      pillar.position.set(mx, 0.525, mz);
+      pillar.castShadow = !this.isSoftwareGl;
+      pillar.receiveShadow = true;
+      const cap = new THREE.Mesh(capGeo, this.mats.stoneDark);
+      cap.position.set(mx, 1.12, mz);
+      cap.castShadow = !this.isSoftwareGl;
+      this.worldGroup.add(pillar, cap);
+    }
   }
 
   private bindEvents(): void {
@@ -616,13 +907,19 @@ export class FortressEngine {
         this.assignWorkerToNode(worker, node);
         return;
       }
+      const projected = resolveNonWallBuildingPush(
+        THREE.MathUtils.clamp(groundPt.x, -26, 26),
+        THREE.MathUtils.clamp(groundPt.z, -26, 26),
+        0.48,
+        this.buildings,
+      );
       worker.task = 'moving';
       worker.targetResourceType = null;
       worker.targetNodeId = null;
-      worker.moveTarget = {
-        x: THREE.MathUtils.clamp(groundPt.x, -26, 26),
-        z: THREE.MathUtils.clamp(groundPt.z, -26, 26),
-      };
+      worker.targetDropoffId = null;
+      worker.gatherTimer = 0;
+      worker.moveTarget = projected;
+      this.unitNavPaths.delete(worker.id);
       this.hudDirty = true;
       return;
     }
@@ -635,23 +932,29 @@ export class FortressEngine {
         soldier.order = 'attack_enemy';
         soldier.targetEnemyId = enemy.id;
         soldier.moveTarget = null;
+        this.unitNavPaths.delete(soldier.id);
         this.pushNotification(`${soldier.name} engaging ${enemy.variant}.`, 'info');
         this.hudDirty = true;
         return;
       }
-      const clampedX = THREE.MathUtils.clamp(groundPt.x, -26, 26);
-      const clampedZ = THREE.MathUtils.clamp(groundPt.z, -26, 26);
+      const projected = resolveNonWallBuildingPush(
+        THREE.MathUtils.clamp(groundPt.x, -26, 26),
+        THREE.MathUtils.clamp(groundPt.z, -26, 26),
+        0.48,
+        this.buildings,
+      );
       if (shiftKey) {
         soldier.order = 'defend';
-        soldier.defendPos = { x: clampedX, z: clampedZ };
+        soldier.defendPos = projected;
         soldier.moveTarget = null;
         soldier.targetEnemyId = null;
       } else {
         soldier.order = 'move';
-        soldier.moveTarget = { x: clampedX, z: clampedZ };
-        soldier.defendPos = { x: clampedX, z: clampedZ };
+        soldier.moveTarget = { ...projected };
+        soldier.defendPos = { ...projected };
         soldier.targetEnemyId = null;
       }
+      this.unitNavPaths.delete(soldier.id);
       soundSynth.playSelect();
       this.hudDirty = true;
     }
@@ -676,8 +979,12 @@ export class FortressEngine {
     if (this.selected?.kind === 'soldier') {
       const soldier = this.soldiers.find((s) => s.id === this.selected?.id);
       if (!soldier) return;
-      const clampedX = THREE.MathUtils.clamp(groundPt.x, -26, 26);
-      const clampedZ = THREE.MathUtils.clamp(groundPt.z, -26, 26);
+      const projected = resolveNonWallBuildingPush(
+        THREE.MathUtils.clamp(groundPt.x, -26, 26),
+        THREE.MathUtils.clamp(groundPt.z, -26, 26),
+        0.48,
+        this.buildings,
+      );
 
       if (mode === 'attack') {
         const enemy = this.pickEnemyAtPointer();
@@ -687,21 +994,22 @@ export class FortressEngine {
           soldier.moveTarget = null;
         } else {
           soldier.order = 'attack_location';
-          soldier.moveTarget = { x: clampedX, z: clampedZ };
-          soldier.defendPos = { x: clampedX, z: clampedZ };
+          soldier.moveTarget = { ...projected };
+          soldier.defendPos = { ...projected };
           soldier.targetEnemyId = null;
         }
       } else if (mode === 'defend') {
         soldier.order = 'defend';
-        soldier.defendPos = { x: clampedX, z: clampedZ };
+        soldier.defendPos = projected;
         soldier.moveTarget = null;
         soldier.targetEnemyId = null;
       } else if (mode === 'move') {
         soldier.order = 'move';
-        soldier.moveTarget = { x: clampedX, z: clampedZ };
-        soldier.defendPos = { x: clampedX, z: clampedZ };
+        soldier.moveTarget = { ...projected };
+        soldier.defendPos = { ...projected };
         soldier.targetEnemyId = null;
       }
+      this.unitNavPaths.delete(soldier.id);
       soundSynth.playSelect();
       this.emitHud();
     }
@@ -724,6 +1032,8 @@ export class FortressEngine {
     this.workerMeshes.clear();
     this.soldierMeshes.clear();
     this.enemyMeshes.clear();
+    this.unitNavPaths.clear();
+    this.navVersion++;
     this.projectiles = [];
     this.particles = [];
     this.selectionRing.visible = false;
@@ -907,9 +1217,13 @@ export class FortressEngine {
 
   private assignWorkerToNode(worker: WorkerData, node: ResourceNodeData): void {
     assignWorkerToResourceNode(worker, node);
+    worker.gatherTimer = 0;
+    this.unitNavPaths.delete(worker.id);
     if (worker.task === 'returning') {
       const dropoff = findNearestDropoff(worker.x, worker.z, this.buildings);
       worker.targetDropoffId = dropoff?.id ?? null;
+    } else {
+      worker.targetDropoffId = null;
     }
     soundSynth.playSelect();
     this.pushNotification(`${worker.name} assigned to gather ${node.type}.`, 'info');
@@ -1029,6 +1343,94 @@ export class FortressEngine {
     this.emitHud();
   }
 
+  public dismantleBuilding(buildingId: string): boolean {
+    const existing = this.buildings.find((b) => b.id === buildingId);
+    if (!existing) return false;
+    if (existing.kind === 'castle') {
+      this.pushNotification('The Main Castle cannot be dismantled.', 'warning');
+      this.emitHud();
+      return false;
+    }
+
+    const res = dismantleBuildingInState(this.buildings, this.resources, buildingId);
+    if (!res.dismantled || !res.removed) return false;
+
+    const removed = res.removed;
+    const def = BUILDING_DEFS[removed.kind];
+    this.buildings = res.nextBuildings;
+    this.resources = res.nextResources;
+    this.invalidateNavigation();
+
+    // Remove visual mesh and dispose per-building geometries and health bar materials
+    const vm = this.buildingMeshes.get(removed.id);
+    if (vm) {
+      this.entitiesGroup.remove(vm.group);
+      vm.group.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          (obj as THREE.Mesh).geometry.dispose();
+        }
+      });
+      for (const child of vm.hpBar.group.children) {
+        if ((child as THREE.Mesh).isMesh) {
+          const mat = (child as THREE.Mesh).material;
+          if (!Array.isArray(mat)) mat.dispose();
+        }
+      }
+      this.buildingMeshes.delete(removed.id);
+    }
+
+    // Redirect or safely idle workers targeting the removed drop-off
+    this.redirectWorkersAfterDropoffRemoved(removed.id);
+    for (const e of this.enemies) {
+      if (e.targetBuildingId === removed.id) {
+        e.targetBuildingId = null;
+      }
+    }
+
+    if (this.selected?.kind === 'building' && this.selected.id === removed.id) {
+      this.selected = null;
+      this.selectionRing.visible = false;
+    }
+    if (this.buildMode) {
+      this.refreshBuildPreview();
+    }
+
+    this.spawnBurst(removed.x, 0.9, removed.z, 0xd6c7a9, 14);
+    soundSynth.playBuild();
+
+    const refundParts: string[] = [];
+    if (def.cost.wood > 0) refundParts.push(`${def.cost.wood}W`);
+    if (def.cost.iron > 0) refundParts.push(`${def.cost.iron}I`);
+    if (def.cost.gold > 0) refundParts.push(`${def.cost.gold}G`);
+    const refundNote = refundParts.length > 0 ? ` (+${refundParts.join(' ')} refunded)` : '';
+    this.pushNotification(`Dismantled ${def.name}${refundNote}.`, 'info');
+    this.emitHud();
+    return true;
+  }
+
+  private invalidateNavigation(): void {
+    this.navVersion++;
+    this.unitNavPaths.clear();
+  }
+
+  private redirectWorkersAfterDropoffRemoved(buildingId: string): void {
+    for (const w of this.workers) {
+      if (w.targetDropoffId !== buildingId) continue;
+      w.targetDropoffId = null;
+      this.unitNavPaths.delete(w.id);
+      if (w.task === 'returning') {
+        const nextDrop = findNearestDropoff(w.x, w.z, this.buildings);
+        if (nextDrop) {
+          w.targetDropoffId = nextDrop.id;
+        } else {
+          w.task = 'idle';
+          w.vx = 0;
+          w.vz = 0;
+        }
+      }
+    }
+  }
+
   public triggerTestRaid(): void {
     const dirs: ApproachDirection[] = ['north', 'east', 'south', 'west'];
     const raidIndex = ++this.stats.raidsTriggered;
@@ -1085,6 +1487,20 @@ export class FortressEngine {
     };
     this.buildings.push(building);
     this.stats.buildingsConstructed++;
+    this.invalidateNavigation();
+    if (isOrdinaryObstacleBuilding(building)) {
+      for (const w of this.workers) {
+        const pushed = resolveNonWallBuildingPush(w.x, w.z, 0.42, [building]);
+        w.x = pushed.x;
+        w.z = pushed.z;
+      }
+      for (const s of this.soldiers) {
+        if (s.hp <= 0) continue;
+        const pushed = resolveNonWallBuildingPush(s.x, s.z, 0.42, [building]);
+        s.x = pushed.x;
+        s.z = pushed.z;
+      }
+    }
     this.syncBuildingVisual(building);
     this.spawnBurst(pos.x, 0.7, pos.z, 0xd6c7a9, 12);
     soundSynth.playBuild();
@@ -1481,41 +1897,74 @@ export class FortressEngine {
       let moving = false;
       let chopping = false;
 
-      if (w.task === 'moving' && w.moveTarget) {
-        const d = distance2D(w.x, w.z, w.moveTarget.x, w.moveTarget.z);
-        if (d < 0.3) {
+      if (w.task === 'moving') {
+        if (!w.moveTarget) {
           w.task = 'idle';
-          w.moveTarget = null;
+          w.vx = 0;
+          w.vz = 0;
+          this.unitNavPaths.delete(w.id);
           this.hudDirty = true;
         } else {
-          moving = true;
-          this.stepToward(w, w.moveTarget.x, w.moveTarget.z, w.speed, dt);
+          const d = distance2D(w.x, w.z, w.moveTarget.x, w.moveTarget.z);
+          if (d < 0.35) {
+            w.task = 'idle';
+            w.moveTarget = null;
+            w.vx = 0;
+            w.vz = 0;
+            this.unitNavPaths.delete(w.id);
+            this.hudDirty = true;
+          } else {
+            moving = true;
+            this.moveFriendlyUnit(w, w.id, w.moveTarget.x, w.moveTarget.z, w.speed, dt, 'worker');
+            const nav = this.unitNavPaths.get(w.id);
+            if (nav && nav.stallTime > 1.25) {
+              w.task = 'idle';
+              w.moveTarget = null;
+              w.vx = 0;
+              w.vz = 0;
+              moving = false;
+              this.unitNavPaths.delete(w.id);
+              this.hudDirty = true;
+            }
+          }
         }
       } else if (w.task === 'moving_to_node') {
         let node = this.resourceNodes.find((n) => n.id === w.targetNodeId && n.remaining > 0) ?? null;
         if (!node && w.targetResourceType) {
           node = findNearestNode(w.x, w.z, this.resourceNodes, w.targetResourceType);
           w.targetNodeId = node?.id ?? null;
+          this.unitNavPaths.delete(w.id);
         }
         if (!node) {
           w.task = 'idle';
           w.targetNodeId = null;
+          w.vx = 0;
+          w.vz = 0;
+          this.unitNavPaths.delete(w.id);
           this.hudDirty = true;
         } else {
           const d = distance2D(w.x, w.z, node.x, node.z);
-          if (d <= 1.35) {
+          if (d <= 1.45) {
             w.task = 'gathering';
             w.gatherTimer = 0;
+            w.vx = 0;
+            w.vz = 0;
             w.facing = Math.atan2(node.x - w.x, node.z - w.z);
+            this.unitNavPaths.delete(w.id);
           } else {
             moving = true;
-            this.stepToward(w, node.x, node.z, w.speed, dt);
+            this.moveFriendlyUnit(w, w.id, node.x, node.z, w.speed, dt, 'worker');
           }
         }
       } else if (w.task === 'gathering') {
         const node = this.resourceNodes.find((n) => n.id === w.targetNodeId && n.remaining > 0) ?? null;
+        w.vx = 0;
+        w.vz = 0;
         if (!node) {
-          w.task = 'moving_to_node';
+          w.gatherTimer = 0;
+          w.targetNodeId = null;
+          w.task = w.targetResourceType ? 'moving_to_node' : 'idle';
+          this.unitNavPaths.delete(w.id);
         } else {
           chopping = true;
           w.gatherTimer += dt;
@@ -1531,39 +1980,59 @@ export class FortressEngine {
                 this.entitiesGroup.remove(nm);
                 this.nodeMeshes.delete(node.id);
               }
+              w.targetNodeId = null;
             }
             const drop = findNearestDropoff(w.x, w.z, this.buildings);
             w.targetDropoffId = drop?.id ?? null;
-            w.task = 'returning';
+            w.task = drop ? 'returning' : 'idle';
+            this.unitNavPaths.delete(w.id);
             this.hudDirty = true;
           }
         }
       } else if (w.task === 'returning') {
-        let drop = this.buildings.find((b) => b.id === w.targetDropoffId && b.hp > 0) ?? null;
-        if (!drop) {
-          drop = findNearestDropoff(w.x, w.z, this.buildings);
-          w.targetDropoffId = drop?.id ?? null;
-        }
-        if (!drop) {
-          w.task = 'idle';
+        if (!w.carryType || w.carryAmount <= 0) {
+          w.carryType = null;
+          w.carryAmount = 0;
+          w.vx = 0;
+          w.vz = 0;
+          w.task = w.targetResourceType ? 'moving_to_node' : 'idle';
+          this.unitNavPaths.delete(w.id);
+          this.hudDirty = true;
         } else {
-          const arrivalDist = drop.footprint === 2 ? 2.45 : 1.55;
-          const d = distance2D(w.x, w.z, drop.x, drop.z);
-          if (d <= arrivalDist) {
-            if (w.carryType && w.carryAmount > 0) {
+          let drop = this.buildings.find((b) => b.id === w.targetDropoffId && b.hp > 0 && BUILDING_DEFS[b.kind].isDropoff) ?? null;
+          if (!drop) {
+            drop = findNearestDropoff(w.x, w.z, this.buildings);
+            w.targetDropoffId = drop?.id ?? null;
+            this.unitNavPaths.delete(w.id);
+          }
+          if (!drop) {
+            w.task = 'idle';
+            w.vx = 0;
+            w.vz = 0;
+          } else {
+            const arrivalDist = drop.footprint === 2 ? 2.55 : 1.65;
+            const d = distance2D(w.x, w.z, drop.x, drop.z);
+            const edgeDist = distanceToBuildingEdge(w.x, w.z, drop);
+            if (d <= arrivalDist || edgeDist <= 0.85) {
               this.resources = addResources(this.resources, w.carryType, w.carryAmount);
               this.stats.resourcesGathered += w.carryAmount;
               soundSynth.playGather();
+              w.carryType = null;
+              w.carryAmount = 0;
+              w.vx = 0;
+              w.vz = 0;
+              w.task = w.targetResourceType ? 'moving_to_node' : 'idle';
+              this.unitNavPaths.delete(w.id);
+              this.hudDirty = true;
+            } else {
+              moving = true;
+              this.moveFriendlyUnit(w, w.id, drop.x, drop.z, w.speed * 0.92, dt, 'worker', drop.id);
             }
-            w.carryType = null;
-            w.carryAmount = 0;
-            w.task = w.targetResourceType ? 'moving_to_node' : 'idle';
-            this.hudDirty = true;
-          } else {
-            moving = true;
-            this.stepToward(w, drop.x, drop.z, w.speed * 0.92, dt);
           }
         }
+      } else {
+        w.vx = 0;
+        w.vz = 0;
       }
 
       if (visual) {
@@ -1591,6 +2060,141 @@ export class FortressEngine {
 
         this.updateHealthBar(visual.hpBar, w.hp, w.maxHp, false);
       }
+    }
+  }
+
+  /**
+   * Obstacle-aware movement for friendly workers and students using cached grid A*.
+   * Routes around ordinary solid buildings (castle, tower, barracks, storage, outpost)
+   * while intentionally treating walls as non-blocking for friendly units.
+   */
+  private moveFriendlyUnit(
+    actor: { x: number; z: number; vx: number; vz: number; facing: number },
+    unitId: string,
+    goalX: number,
+    goalZ: number,
+    speed: number,
+    dt: number,
+    kind: 'worker' | 'soldier',
+    ignoreGoalBuildingId?: string,
+  ): void {
+    const unitRadius = 0.36;
+    const goalDist = distance2D(actor.x, actor.z, goalX, goalZ);
+    if (goalDist < 0.01) {
+      actor.vx = 0;
+      actor.vz = 0;
+      return;
+    }
+
+    let nav = this.unitNavPaths.get(unitId);
+    const goalMoved = !nav || distance2D(nav.goalX, nav.goalZ, goalX, goalZ) > 0.65;
+    if (!nav || nav.navVersion !== this.navVersion || goalMoved) {
+      const waypoints = findFriendlyPath(actor.x, actor.z, goalX, goalZ, this.buildings, {
+        clearance: 0.34,
+        ignoreGoalBuildingId,
+      });
+      nav = {
+        goalX,
+        goalZ,
+        navVersion: this.navVersion,
+        waypoints,
+        lastGoalDist: goalDist,
+        stallTime: 0,
+      };
+      this.unitNavPaths.set(unitId, nav);
+    }
+
+    // Drop reached intermediate waypoints
+    while (nav.waypoints.length > 1) {
+      const wp = nav.waypoints[0]!;
+      if (distance2D(actor.x, actor.z, wp.x, wp.z) <= 0.42) {
+        nav.waypoints.shift();
+      } else {
+        break;
+      }
+    }
+
+    // If line to final goal is now clear, collapse directly onto goal
+    if (
+      nav.waypoints.length > 1 &&
+      hasClearFriendlyLine(actor.x, actor.z, goalX, goalZ, this.buildings, 0.34, ignoreGoalBuildingId)
+    ) {
+      nav.waypoints = [{ x: goalX, z: goalZ }];
+    }
+
+    const activeTarget = nav.waypoints[0] ?? { x: goalX, z: goalZ };
+    const dx = activeTarget.x - actor.x;
+    const dz = activeTarget.z - actor.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.01) {
+      actor.vx = 0;
+      actor.vz = 0;
+      return;
+    }
+
+    let dirX = dx / dist;
+    let dirZ = dz / dist;
+
+    // Gentle separation against nearby friendly units while moving to avoid stacking
+    let sepX = 0;
+    let sepZ = 0;
+    const sepRange = 0.72;
+    for (const w2 of this.workers) {
+      if (kind === 'worker' && w2.id === unitId) continue;
+      if (w2.task === 'gathering') continue;
+      const sx = actor.x - w2.x;
+      const sz = actor.z - w2.z;
+      const sd = Math.hypot(sx, sz);
+      if (sd > 0.001 && sd < sepRange) {
+        const push = ((sepRange - sd) / sepRange) * 0.42;
+        sepX += (sx / sd) * push;
+        sepZ += (sz / sd) * push;
+      }
+    }
+    for (const s2 of this.soldiers) {
+      if (s2.hp <= 0 || (kind === 'soldier' && s2.id === unitId)) continue;
+      const sx = actor.x - s2.x;
+      const sz = actor.z - s2.z;
+      const sd = Math.hypot(sx, sz);
+      if (sd > 0.001 && sd < sepRange) {
+        const push = ((sepRange - sd) / sepRange) * 0.42;
+        sepX += (sx / sd) * push;
+        sepZ += (sz / sd) * push;
+      }
+    }
+
+    if (sepX !== 0 || sepZ !== 0) {
+      dirX += sepX;
+      dirZ += sepZ;
+      const len = Math.hypot(dirX, dirZ) || 1;
+      dirX /= len;
+      dirZ /= len;
+    }
+
+    const step = Math.min(dist, speed * dt);
+    const rawNx = THREE.MathUtils.clamp(actor.x + dirX * step, -26.8, 26.8);
+    const rawNz = THREE.MathUtils.clamp(actor.z + dirZ * step, -26.8, 26.8);
+    const resolved = resolveNonWallBuildingPush(rawNx, rawNz, unitRadius, this.buildings, ignoreGoalBuildingId);
+
+    const movedX = resolved.x - actor.x;
+    const movedZ = resolved.z - actor.z;
+    const movedDist = Math.hypot(movedX, movedZ);
+    actor.x = resolved.x;
+    actor.z = resolved.z;
+    if (dt > 0) {
+      actor.vx = movedX / dt;
+      actor.vz = movedZ / dt;
+    }
+    if (movedDist > 0.004) {
+      actor.facing = Math.atan2(movedX, movedZ);
+    }
+
+    const newGoalDist = distance2D(actor.x, actor.z, goalX, goalZ);
+    if (newGoalDist < nav.lastGoalDist - 0.02) {
+      nav.lastGoalDist = newGoalDist;
+      nav.stallTime = 0;
+    } else {
+      nav.stallTime += dt;
     }
   }
 
@@ -1643,6 +2247,7 @@ export class FortressEngine {
           if (this.selected?.kind === 'soldier' && this.selected.id === s.id) {
             this.selected = null;
           }
+          this.unitNavPaths.delete(s.id);
           this.soldiers.splice(i, 1);
           this.hudDirty = true;
         }
@@ -1657,19 +2262,29 @@ export class FortressEngine {
         const d = distance2D(s.x, s.z, decision.moveTo.x, decision.moveTo.z);
         if (d > 0.28) {
           nextAnim = 'move';
-          this.stepToward(s, decision.moveTo.x, decision.moveTo.z, s.speed, dt);
+          this.moveFriendlyUnit(s, s.id, decision.moveTo.x, decision.moveTo.z, s.speed, dt, 'soldier');
         } else if (s.order === 'move') {
           s.order = 'defend';
           s.moveTarget = null;
+          s.vx = 0;
+          s.vz = 0;
+          this.unitNavPaths.delete(s.id);
         }
       } else if (decision.shouldAttack && decision.targetEnemy) {
         nextAnim = 'attack';
+        s.vx = 0;
+        s.vz = 0;
+        this.unitNavPaths.delete(s.id);
         s.facing = Math.atan2(decision.targetEnemy.x - s.x, decision.targetEnemy.z - s.z);
         if (s.attackTimer <= 0) {
           s.attackTimer = s.attackCooldown;
           this.damageEnemy(decision.targetEnemy, s.attackDamage);
           soundSynth.playAttack();
         }
+      } else {
+        s.vx = 0;
+        s.vz = 0;
+        this.unitNavPaths.delete(s.id);
       }
 
       if (s.animState !== nextAnim) {
@@ -1849,6 +2464,12 @@ export class FortressEngine {
         this.buildingMeshes.delete(building.id);
       }
       this.buildings = this.buildings.filter((b) => b.id !== building.id);
+      this.invalidateNavigation();
+      this.redirectWorkersAfterDropoffRemoved(building.id);
+      if (this.selected?.kind === 'building' && this.selected.id === building.id) {
+        this.selected = null;
+        this.selectionRing.visible = false;
+      }
       this.spawnBurst(building.x, 1.0, building.z, 0xa8a29e, 16);
       this.pushNotification(`${BUILDING_DEFS[building.kind].name} was destroyed!`, 'danger');
     }

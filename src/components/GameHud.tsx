@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowUpCircle,
   ChevronDown,
@@ -11,6 +11,7 @@ import {
   Save,
   Shield,
   Swords,
+  Trash2,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -40,6 +41,7 @@ interface GameHudProps {
   onSave: () => void;
   onSelectBuild: (kind: BuildingKind | null) => void;
   onUpgradeCastle: () => void;
+  onDismantleBuilding: (buildingId: string) => void;
   onRecruitSoldier: (modelId: SoldierModelId) => void;
   onSelectWorker: (id: string) => void;
   onSelectSoldier: (id: string) => void;
@@ -61,6 +63,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSave,
   onSelectBuild,
   onUpgradeCastle,
+  onDismantleBuilding,
   onRecruitSoldier,
   onSelectWorker,
   onSelectSoldier,
@@ -73,11 +76,41 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [recruitStudentId, setRecruitStudentId] = useState<string>(CURRENT_RECRUIT_STUDENT_ID);
   const [recruitVariantId, setRecruitVariantId] = useState<SoldierModelId>(CURRENT_RECRUIT_MODEL_ID);
+  const [pendingDismantle, setPendingDismantle] = useState<{
+    id: string;
+    kind: BuildingKind;
+    title: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setPendingDismantle(null);
+  }, [hud.selected?.id, hud.selected?.kind]);
+
+  useEffect(() => {
+    if (!pendingDismantle) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPendingDismantle(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [pendingDismantle]);
 
   const handleSelectRecruitStudent = (student: StudentDefinition) => {
     setRecruitStudentId(student.id);
     setRecruitVariantId(student.defaultVariantId);
   };
+
+  const canDismantleSelected = Boolean(
+    hud.selected?.kind === 'building' &&
+      hud.selected.buildingKind &&
+      hud.selected.buildingKind !== 'castle',
+  );
+  const pendingRefundCost = pendingDismantle ? BUILDING_DEFS[pendingDismantle.kind].cost : null;
+  const pendingIsDropoff = pendingDismantle ? Boolean(BUILDING_DEFS[pendingDismantle.kind].isDropoff) : false;
 
   const castleTier = CASTLE_TIERS[hud.castleLevel];
   const castleRatio = Math.max(0, Math.min(100, Math.round((hud.castleHp / Math.max(1, hud.castleMaxHp)) * 100)));
@@ -399,16 +432,36 @@ export const GameHud: React.FC<GameHudProps> = ({
                       </h3>
                       <p className="text-xs text-[#a5b0a8]">{hud.selected.subtitle}</p>
                     </div>
-                    {typeof hud.selected.hp === 'number' && typeof hud.selected.maxHp === 'number' && (
-                      <span className="font-mono-num text-xs text-[#a7f3d0] whitespace-nowrap">
-                        {Math.round(hud.selected.hp)}/{hud.selected.maxHp} HP
-                      </span>
-                    )}
-                    {typeof hud.selected.nodeRemaining === 'number' && (
-                      <span className="font-mono-num text-xs text-[#fde68a] whitespace-nowrap">
-                        {hud.selected.nodeRemaining} left
-                      </span>
-                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {typeof hud.selected.hp === 'number' && typeof hud.selected.maxHp === 'number' && (
+                        <span className="font-mono-num text-xs text-[#a7f3d0] whitespace-nowrap">
+                          {Math.round(hud.selected.hp)}/{hud.selected.maxHp} HP
+                        </span>
+                      )}
+                      {typeof hud.selected.nodeRemaining === 'number' && (
+                        <span className="font-mono-num text-xs text-[#fde68a] whitespace-nowrap">
+                          {hud.selected.nodeRemaining} left
+                        </span>
+                      )}
+                      {canDismantleSelected && hud.selected.buildingKind && (
+                        <button
+                          type="button"
+                          aria-label="Dismantle building"
+                          title="Dismantle building for 100% refund"
+                          onClick={() =>
+                            setPendingDismantle({
+                              id: hud.selected!.id,
+                              kind: hud.selected!.buildingKind!,
+                              title: hud.selected!.title,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium bg-[#4a1c1c] hover:bg-[#642525] border border-[#8f3838] text-[#fee2e2] rounded transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Dismantle
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {/* Worker Controls */}
@@ -548,6 +601,82 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
         )}
       </div>
+
+      {/* In-game Building Dismantle Confirmation Dialog */}
+      {pendingDismantle && pendingRefundCost && (
+        <div
+          className="fixed inset-0 z-40 pointer-events-auto flex items-center justify-center bg-[#0c100e]/78 px-4"
+          onClick={() => setPendingDismantle(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="dismantle-dialog-title"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-[#171e1b] border border-[#3a4740] rounded-md p-5 shadow-2xl"
+          >
+            <h2 id="dismantle-dialog-title" className="font-display text-lg font-bold text-[#f6efe2]">
+              Dismantle {pendingDismantle.title}?
+            </h2>
+            <p className="text-xs text-[#a8b2ab] mt-1.5 leading-relaxed">
+              This removes the structure permanently and refunds 100% of its original construction cost.
+            </p>
+
+            <div className="mt-4 p-3 bg-[#121715] border border-[#29332d] rounded">
+              <span className="block text-[11px] text-[#909b94] mb-1.5">Full Refund</span>
+              <div className="flex flex-wrap items-center gap-3 text-xs font-mono-num">
+                {pendingRefundCost.wood > 0 && (
+                  <span className="text-[#86efac]">+{pendingRefundCost.wood} Wood</span>
+                )}
+                {pendingRefundCost.iron > 0 && (
+                  <span className="text-[#cbd5e1]">+{pendingRefundCost.iron} Iron</span>
+                )}
+                {pendingRefundCost.gold > 0 && (
+                  <span className="text-[#fde68a]">+{pendingRefundCost.gold} Gold</span>
+                )}
+                {pendingRefundCost.wood === 0 &&
+                  pendingRefundCost.iron === 0 &&
+                  pendingRefundCost.gold === 0 && (
+                    <span className="text-[#a5b0a8]">No resource cost</span>
+                  )}
+              </div>
+            </div>
+
+            {pendingIsDropoff && (
+              <p className="mt-3 text-[11px] text-[#fde68a] bg-[#2f2510]/80 border border-[#6b501e] rounded px-3 py-2">
+                Returning workers delivering here will reroute to another valid drop-off, or enter idle if none remain.
+              </p>
+            )}
+            {pendingDismantle.kind === 'barracks' && (
+              <p className="mt-3 text-[11px] text-[#fde68a] bg-[#2f2510]/80 border border-[#6b501e] rounded px-3 py-2">
+                Students cannot be recruited while no Barracks stands.
+              </p>
+            )}
+
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDismantle(null)}
+                className="px-3.5 py-1.5 text-xs font-medium bg-[#222c27] hover:bg-[#2c3832] text-[#e6dfd1] border border-[#3c4a42] rounded transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = pendingDismantle.id;
+                  setPendingDismantle(null);
+                  onDismantleBuilding(targetId);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-[#882020] hover:bg-[#a32727] text-[#fee2e2] border border-[#b93838] rounded transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Confirm Dismantle
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
