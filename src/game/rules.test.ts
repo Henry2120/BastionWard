@@ -5,12 +5,14 @@ import {
   canAfford,
   canDismantleBuilding,
   canPlaceBuilding,
+  computeAttackApproachPoint,
   createInitialMap,
   createEnemyUnit,
   createSoldierUnit,
   deductCost,
   deserializeGameState,
   dismantleBuildingInState,
+  distance2D,
   distanceToBuildingEdge,
   findBlockingBuilding,
   findFriendlyPath,
@@ -23,9 +25,18 @@ import {
   resolveNonWallBuildingPush,
   selectSoldierTarget,
   serializeGameState,
+  shouldReplaceSoldierVisual,
+  SOLDIER_ATTACK_EXIT_BUFFER,
+  SOLDIER_DEFEND_RETURN_DIST,
+  SOLDIER_MOVE_ARRIVAL_DIST,
   upgradeCastleBuilding,
   worldToGrid,
 } from './rules';
+import {
+  CURRENT_RECRUIT_MODEL_ID,
+  formatSoldierDisplayName,
+  getStudentVariant,
+} from './studentRegistry';
 import {
   BUILDING_DEFS,
   BuildingData,
@@ -393,4 +404,236 @@ test('student manual chase, attack-location, and assisted engage remain intact',
   assert.equal(assistedStrike.targetEnemy?.id, enemy.id);
   assert.equal(assistedStrike.shouldAttack, true);
   assert.equal(assistedStrike.moveTo, null);
+});
+
+test('Bug 1: assisted move near an enemy arrives cleanly without oscillating at the moveTarget boundary', () => {
+  const student = createSoldierUnit('s_osc', 'Hina (Dress) #1', CURRENT_RECRUIT_MODEL_ID, 0, 0);
+  student.behaviorMode = 'assisted';
+  student.order = 'move';
+  student.moveTarget = { x: 0, z: 6 };
+  student.defendPos = { x: 0, z: 6 };
+
+  // Enemy is inside detectionRange (11.5) but outside attackRange (3.4) from moveTarget
+  const enemy = createEnemyUnit('e_near', 'raider', 'south', 0);
+  enemy.x = 0;
+  enemy.z = 13;
+
+  // Simulate fixed-timestep ticks mirroring updateSoldiers(): commit arrival before selectSoldierTarget
+  const dt = 1 / 60;
+  let directionFlips = 0;
+  let prevDirZ = 0;
+  let moveClearedAtTick = -1;
+  let reachedAttackTick = -1;
+  let prevStandPos: { x: number; z: number } | null = null;
+  let standRecomputes = 0;
+
+  for (let tick = 0; tick < 240; tick++) {
+    if (student.order === 'move' && student.moveTarget) {
+      if (distance2D(student.x, student.z, student.moveTarget.x, student.moveTarget.z) <= SOLDIER_MOVE_ARRIVAL_DIST) {
+        student.order = 'defend';
+        student.moveTarget = null;
+        moveClearedAtTick = tick;
+      }
+    }
+
+    const decision = selectSoldierTarget(student, [enemy], {
+      isAttacking: student.animState === 'attack',
+    });
+    if (student.behaviorMode === 'assisted' && student.order !== 'attack_enemy') {
+      student.targetEnemyId = decision.targetEnemy?.id ?? null;
+    }
+
+    if (decision.moveTo) {
+      let goal = decision.moveTo;
+      if (decision.targetEnemy) {
+        const canReuse =
+          prevStandPos !== null &&
+          distance2D(prevStandPos.x, prevStandPos.z, enemy.x, enemy.z) <= student.attackRange - 0.15;
+        if (!canReuse) {
+          prevStandPos = computeAttackApproachPoint(
+            student.x,
+            student.z,
+            enemy.x,
+            enemy.z,
+            student.attackRange,
+          );
+          standRecomputes++;
+        }
+        goal = prevStandPos!;
+      }
+
+      const dz = goal.z - student.z;
+      const dist = distance2D(student.x, student.z, goal.x, goal.z);
+      if (dist > 0.01) {
+        const step = Math.min(dist, student.speed * dt);
+        const dirZ = dz / dist;
+        if (prevDirZ !== 0 && Math.sign(dirZ) !== Math.sign(prevDirZ)) {
+          directionFlips++;
+        }
+        prevDirZ = dirZ;
+        student.x += ((goal.x - student.x) / dist) * step;
+        student.z += dirZ * step;
+      }
+      student.animState = 'move';
+    } else if (decision.shouldAttack) {
+      student.animState = 'attack';
+      reachedAttackTick = tick;
+      break;
+    }
+  }
+
+  assert.ok(moveClearedAtTick >= 0, 'move order should clear cleanly upon arrival');
+  assert.ok(reachedAttackTick > moveClearedAtTick, 'student should smoothly engage enemy after arriving');
+  assert.equal(directionFlips, 0, 'student should never reverse direction while moving and engaging');
+  assert.equal(standRecomputes, 1, 'stationary enemy standoff spot should be computed once');
+  assert.ok(distance2D(student.x, student.z, enemy.x, enemy.z) <= student.attackRange);
+});
+
+test('Bug 1: attack-range hysteresis, standoff avoidance, and target stickiness stay stable', () => {
+  const student = createSoldierUnit('s_hyst', 'Hina (Dress) #1', CURRENT_RECRUIT_MODEL_ID, 0, 0);
+  const enemy = createEnemyUnit('e_hyst', 'raider', 'south', 0);
+  enemy.x = 0;
+  enemy.z = student.attackRange + 0.15; // Just past attackRange (3.4), inside exit buffer (3.75)
+
+  // Not yet attacking -> keeps approaching
+  const approaching = selectSoldierTarget(student, [enemy], { isAttacking: false });
+  assert.equal(approaching.shouldAttack, false);
+  assert.ok(approaching.moveTo);
+
+  // Already attacking -> holds attack stance inside hysteresis buffer
+  const holding = selectSoldierTarget(student, [enemy], { isAttacking: true });
+  assert.equal(holding.shouldAttack, true);
+  assert.equal(holding.moveTo, null);
+
+  // Beyond exit buffer -> resumes approach cleanly
+  enemy.z = student.attackRange + SOLDIER_ATTACK_EXIT_BUFFER + 0.25;
+  const resumeChase = selectSoldierTarget(student, [enemy], { isAttacking: true });
+  assert.equal(resumeChase.shouldAttack, false);
+  assert.ok(resumeChase.moveTo);
+
+  // Standoff approach point sits inside attackRange, outside enemy center, and clear of solid buildings
+  const tower = makeTestBuilding('tower_stand', 'tower', 0, 2); // occupies x:[0,2], z:[4,6]
+  const stand = computeAttackApproachPoint(1, 0, 1, 7.2, student.attackRange, [tower]);
+  const distToEnemy = distance2D(stand.x, stand.z, 1, 7.2);
+  assert.ok(distToEnemy > 1.0, 'student should not aim directly at enemy center');
+  assert.ok(distToEnemy <= student.attackRange - 0.1, 'standoff point must lie inside attackRange');
+  assert.ok(distanceToBuildingEdge(stand.x, stand.z, tower) >= 0.41, 'standoff point must stay outside solid building');
+
+  // Target stickiness keeps current target when another enemy is nearly equidistant
+  const e1 = createEnemyUnit('e_sticky_1', 'raider', 'south', 0);
+  e1.x = 0;
+  e1.z = 8.0;
+  const e2 = createEnemyUnit('e_sticky_2', 'raider', 'south', 0);
+  e2.x = 0;
+  e2.z = 7.6; // only 0.4 closer (< 0.8 stickiness window)
+  student.behaviorMode = 'assisted';
+  student.order = 'defend';
+  student.targetEnemyId = e1.id;
+  assert.equal(selectSoldierTarget(student, [e1, e2]).targetEnemy?.id, e1.id);
+
+  // Defend return threshold exceeds move arrival threshold to avoid jitter
+  assert.ok(SOLDIER_DEFEND_RETURN_DIST > SOLDIER_MOVE_ARRIVAL_DIST + 0.25);
+});
+
+test('Bug 2: Hina (Dress), multiple variants, and unavailable saved model IDs survive repeated save/load cycles', () => {
+  const map = createInitialMap(2027);
+  const hinaDress = createSoldierUnit('soldier_100', 'Hina (Dress) #1', 'hina__dress', 2, 4);
+  hinaDress.hp = 92;
+  hinaDress.behaviorMode = 'manual';
+  hinaDress.order = 'attack_location';
+  hinaDress.moveTarget = { x: 8, z: 10 };
+  hinaDress.defendPos = { x: 4, z: 5 };
+  hinaDress.targetEnemyId = 'enemy_7';
+
+  const hinaOriginal = createSoldierUnit('soldier_101', 'Hina #2', 'hina', -2, 3);
+  const serikaSwimsuit = createSoldierUnit('soldier_102', 'Serika (Swimsuit) #3', 'serika__swimsuit', 5, -1);
+  const airiBand = createSoldierUnit('soldier_103', 'Airi (Band) #4', 'airi__band', -4, -2);
+  const unavailable = createSoldierUnit('soldier_104', 'Legacy Custom #5', 'retired_student__alt', 1, -6);
+
+  const initialSoldiers = [hinaDress, hinaOriginal, serikaSwimsuit, airiBand, unavailable];
+  let current = {
+    seed: 2027,
+    resources: { ...STARTING_RESOURCES },
+    stats: {
+      elapsedSeconds: 120,
+      enemiesDefeated: 9,
+      buildingsConstructed: 4,
+      resourcesGathered: 300,
+      raidsTriggered: 2,
+      castleLevel: 1 as const,
+    },
+    resourceNodes: map.resourceNodes,
+    buildings: map.buildings,
+    workers: map.workers,
+    soldiers: initialSoldiers,
+    enemies: [],
+    nextIdCounter: 50, // intentionally stale to verify collision-safe recovery
+  };
+
+  // Repeated save/load cycles (3 round trips)
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const raw = serializeGameState(current);
+    const loaded = deserializeGameState(raw);
+    assert.ok(loaded, `cycle ${cycle + 1} should deserialize cleanly`);
+    assert.equal(loaded.soldiers.length, initialSoldiers.length);
+    assert.ok(loaded.nextIdCounter >= 105, 'nextIdCounter must exceed loaded soldier ID suffixes');
+
+    const loadedHinaDress = loaded.soldiers.find((s) => s.id === 'soldier_100');
+    assert.ok(loadedHinaDress);
+    assert.equal(loadedHinaDress.modelId, 'hina__dress');
+    assert.equal(loadedHinaDress.name, 'Hina (Dress) #1');
+    assert.equal(loadedHinaDress.hp, 92);
+    assert.equal(loadedHinaDress.behaviorMode, 'manual');
+    assert.equal(loadedHinaDress.order, 'attack_location');
+    assert.deepEqual(loadedHinaDress.moveTarget, { x: 8, z: 10 });
+    assert.deepEqual(loadedHinaDress.defendPos, { x: 4, z: 5 });
+    assert.equal(loadedHinaDress.targetEnemyId, 'enemy_7');
+
+    // Multiple distinct students & costumes remain distinct
+    assert.deepEqual(
+      loaded.soldiers.map((s) => ({ id: s.id, modelId: s.modelId, name: s.name })),
+      initialSoldiers.map((s) => ({ id: s.id, modelId: s.modelId, name: s.name })),
+    );
+
+    // Registry lookup resolves exact saved variants and preserves unavailable model ID verbatim
+    assert.equal(getStudentVariant(loadedHinaDress.modelId)?.variant.fileName, 'Hina (Dress).glb');
+    const loadedUnavailable = loaded.soldiers.find((s) => s.id === 'soldier_104')!;
+    assert.equal(loadedUnavailable.modelId, 'retired_student__alt');
+    assert.equal(getStudentVariant(loadedUnavailable.modelId), undefined);
+    assert.equal(formatSoldierDisplayName(loadedUnavailable.modelId), 'retired_student__alt');
+
+    // Visual rebuild binding keeps each saved student's exact modelId and upgrades only when THAT model loads
+    assert.equal(
+      shouldReplaceSoldierVisual({ modelId: 'hina__dress', isFallback: true }, loadedHinaDress.modelId, true),
+      true,
+    );
+    assert.equal(
+      shouldReplaceSoldierVisual({ modelId: 'hina', isFallback: false }, loadedHinaDress.modelId, true),
+      true,
+    );
+    assert.equal(
+      shouldReplaceSoldierVisual({ modelId: 'hina__dress', isFallback: false }, loadedHinaDress.modelId, true),
+      false,
+    );
+    assert.equal(
+      shouldReplaceSoldierVisual(
+        { modelId: 'retired_student__alt', isFallback: true },
+        loadedUnavailable.modelId,
+        false,
+      ),
+      false,
+    );
+
+    current = {
+      seed: loaded.seed,
+      resources: loaded.resources,
+      stats: loaded.stats,
+      resourceNodes: loaded.resourceNodes,
+      buildings: loaded.buildings,
+      workers: loaded.workers,
+      soldiers: loaded.soldiers,
+      enemies: loaded.enemies,
+      nextIdCounter: loaded.nextIdCounter,
+    };
+  }
 });

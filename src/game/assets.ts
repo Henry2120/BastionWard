@@ -1656,6 +1656,7 @@ export class GlbCharacterLibrary {
   private cache = new Map<SoldierModelId, CachedGlbAsset>();
   private loadingPromises = new Map<SoldierModelId, Promise<CachedGlbAsset | null>>();
   private failed = new Set<SoldierModelId>();
+  private missingVariants = new Set<SoldierModelId>();
 
   public async preloadAll(): Promise<void> {
     await Promise.all(DEFAULT_PRELOAD_IDS.map((id) => this.loadModel(id)));
@@ -1666,86 +1667,113 @@ export class GlbCharacterLibrary {
   }
 
   public isLoading(modelId: SoldierModelId): boolean {
-    return this.loadingPromises.has(modelId) && !this.cache.has(modelId) && !this.failed.has(modelId);
+    return this.loadingPromises.has(modelId);
   }
 
   public hasFailed(modelId: SoldierModelId): boolean {
-    return this.failed.has(modelId);
+    return this.failed.has(modelId) || this.missingVariants.has(modelId);
   }
 
-  public async loadModel(modelId: SoldierModelId): Promise<CachedGlbAsset | null> {
+  public isMissingFromRegistry(modelId: SoldierModelId): boolean {
+    return this.missingVariants.has(modelId);
+  }
+
+  public async loadModel(
+    modelId: SoldierModelId,
+    options?: { retryFailed?: boolean },
+  ): Promise<CachedGlbAsset | null> {
     if (this.cache.has(modelId)) return this.cache.get(modelId)!;
-    if (this.failed.has(modelId)) return null;
+    if (this.missingVariants.has(modelId)) return null;
+    if (this.failed.has(modelId)) {
+      if (!options?.retryFailed) return null;
+      this.failed.delete(modelId);
+    }
     if (this.loadingPromises.has(modelId)) return this.loadingPromises.get(modelId)!;
 
     const resolved = getStudentVariant(modelId);
-    if (!resolved) {
-      this.failed.add(modelId);
+    if (!resolved || resolved.variant.id !== modelId) {
+      this.missingVariants.add(modelId);
       return null;
     }
 
     const fileName = getModelUrl(resolved.variant.fileName);
-    const promise = new Promise<CachedGlbAsset | null>((resolve) => {
-      this.loader.load(
-        fileName,
-        (gltf) => {
-          const clips = gltf.animations ?? [];
-          const clipMap = {
-            idle: findMatchingClip(clips, [
-              'Normal_Idle',
-              'Normal01_Idle',
-              'Stand_Idle',
-              'Idle',
-              'Cafe_Idle',
-              'Formation_Idle',
-            ]),
-            move: findMatchingClip(clips, ['Move_Ing', 'Walk', 'Cafe_Walk', 'Run']),
-            attack: findMatchingClip(clips, [
-              'Normal_Attack_Ing',
-              'Normal01_Attack_Ing',
-              'Stand_Attack_Ing',
-              'Normal_Attack_Start',
-              'Normal01_Attack_Start',
-              'Exs',
-              'Attack',
-              'Cafe_Reaction',
-            ]),
-            death: findMatchingClip(clips, ['Vital_Death', 'Vital_Dying_Ing', 'Death']),
-          };
+    let promise!: Promise<CachedGlbAsset | null>;
+    const clearLoadingPromise = () => {
+      if (this.loadingPromises.get(modelId) === promise) {
+        this.loadingPromises.delete(modelId);
+      }
+    };
 
-          // Normalize material settings so Blue Archive models read crisply in outdoor lighting
-          gltf.scene.traverse((obj) => {
-            if ((obj as THREE.Mesh).isMesh) {
-              const mesh = obj as THREE.Mesh;
-              mesh.castShadow = true;
-              mesh.receiveShadow = true;
-              mesh.frustumCulled = false;
-              const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-              for (const m of mats) {
-                if (m && 'envMapIntensity' in m) {
-                  (m as THREE.MeshStandardMaterial).envMapIntensity = 0.45;
+    promise = new Promise<CachedGlbAsset | null>((resolve) => {
+      const handleError = () => {
+        clearLoadingPromise();
+        this.failed.add(modelId);
+        resolve(null);
+      };
+
+      try {
+        this.loader.load(
+          fileName,
+          (gltf) => {
+            clearLoadingPromise();
+            const clips = gltf.animations ?? [];
+            const clipMap = {
+              idle: findMatchingClip(clips, [
+                'Normal_Idle',
+                'Normal01_Idle',
+                'Stand_Idle',
+                'Idle',
+                'Cafe_Idle',
+                'Formation_Idle',
+              ]),
+              move: findMatchingClip(clips, ['Move_Ing', 'Walk', 'Cafe_Walk', 'Run']),
+              attack: findMatchingClip(clips, [
+                'Normal_Attack_Ing',
+                'Normal01_Attack_Ing',
+                'Stand_Attack_Ing',
+                'Normal_Attack_Start',
+                'Normal01_Attack_Start',
+                'Exs',
+                'Attack',
+                'Cafe_Reaction',
+              ]),
+              death: findMatchingClip(clips, ['Vital_Death', 'Vital_Dying_Ing', 'Death']),
+            };
+
+            // Normalize material settings so Blue Archive models read crisply in outdoor lighting
+            gltf.scene.traverse((obj) => {
+              if ((obj as THREE.Mesh).isMesh) {
+                const mesh = obj as THREE.Mesh;
+                mesh.castShadow = true;
+                mesh.receiveShadow = true;
+                mesh.frustumCulled = false;
+                const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+                for (const m of mats) {
+                  if (m && 'envMapIntensity' in m) {
+                    (m as THREE.MeshStandardMaterial).envMapIntensity = 0.45;
+                  }
                 }
               }
-            }
-          });
+            });
 
-          const asset: CachedGlbAsset = {
-            modelId,
-            fileName,
-            gltf,
-            clipMap,
-            availableClips: clips.map((c) => c.name),
-            targetScale: 1.45,
-          };
-          this.cache.set(modelId, asset);
-          resolve(asset);
-        },
-        undefined,
-        () => {
-          this.failed.add(modelId);
-          resolve(null);
-        },
-      );
+            const asset: CachedGlbAsset = {
+              modelId,
+              fileName,
+              gltf,
+              clipMap,
+              availableClips: clips.map((c) => c.name),
+              targetScale: 1.45,
+            };
+            this.failed.delete(modelId);
+            this.cache.set(modelId, asset);
+            resolve(asset);
+          },
+          undefined,
+          handleError,
+        );
+      } catch {
+        handleError();
+      }
     });
 
     this.loadingPromises.set(modelId, promise);
@@ -1754,7 +1782,7 @@ export class GlbCharacterLibrary {
 
   public instantiateSoldier(modelId: SoldierModelId, mats: MaterialBank): InstantiatedGlbSoldier {
     const cached = this.cache.get(modelId);
-    if (!cached) {
+    if (!cached || cached.modelId !== modelId) {
       return {
         root: createFallbackSoldierMesh(mats),
         mixer: null,
@@ -1808,6 +1836,7 @@ export class GlbCharacterLibrary {
       ...DEFAULT_PRELOAD_IDS,
       ...this.cache.keys(),
       ...this.failed.values(),
+      ...this.missingVariants.values(),
       ...this.loadingPromises.keys(),
     ]);
     return Array.from(trackedIds).map((id) => {
@@ -1818,7 +1847,7 @@ export class GlbCharacterLibrary {
           modelId: id,
           fileName: resolved ? getModelUrl(resolved.variant.fileName) : id,
           loaded: false,
-          fallbackUsed: this.failed.has(id),
+          fallbackUsed: this.hasFailed(id),
           availableClips: [],
           mappedClips: { idle: null, move: null, attack: null, death: null },
         };

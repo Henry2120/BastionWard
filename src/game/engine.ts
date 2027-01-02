@@ -18,6 +18,7 @@ import {
   assignWorkerToResourceNode,
   canAfford,
   canPlaceBuilding,
+  computeAttackApproachPoint,
   createEnemyUnit,
   createInitialMap,
   createSeededRng,
@@ -37,6 +38,8 @@ import {
   isOrdinaryObstacleBuilding,
   resolveNonWallBuildingPush,
   selectSoldierTarget,
+  shouldReplaceSoldierVisual,
+  SOLDIER_MOVE_ARRIVAL_DIST,
   upgradeCastleBuilding,
   worldToGrid,
 } from './rules';
@@ -139,9 +142,10 @@ export class FortressEngine {
   private workerMeshes = new Map<string, { group: THREE.Group; hpBar: HealthBarVisual; phase: number }>();
   private soldierMeshes = new Map<
     string,
-    { inst: InstantiatedGlbSoldier; hpBar: HealthBarVisual; phase: number }
+    { inst: InstantiatedGlbSoldier; hpBar: HealthBarVisual; phase: number; modelId: SoldierModelId }
   >();
   private enemyMeshes = new Map<string, { group: THREE.Group; hpBar: HealthBarVisual; phase: number }>();
+  private warnedModelLoads = new Set<SoldierModelId>();
 
   private projectiles: Projectile[] = [];
   private particles: DustParticle[] = [];
@@ -194,6 +198,9 @@ export class FortressEngine {
       waypoints: Array<{ x: number; z: number }>;
       lastGoalDist: number;
       stallTime: number;
+      targetEnemyId: string | null;
+      anchorEnemyX: number;
+      anchorEnemyZ: number;
     }
   >();
 
@@ -1020,8 +1027,7 @@ export class FortressEngine {
     for (const [, g] of this.nodeMeshes) this.entitiesGroup.remove(g);
     for (const [, v] of this.workerMeshes) this.entitiesGroup.remove(v.group);
     for (const [, v] of this.soldierMeshes) {
-      v.inst.mixer?.stopAllAction();
-      this.entitiesGroup.remove(v.inst.root);
+      this.disposeSoldierVisual(v.inst);
     }
     for (const [, v] of this.enemyMeshes) this.entitiesGroup.remove(v.group);
     for (const p of this.projectiles) this.effectsGroup.remove(p.mesh);
@@ -1063,6 +1069,7 @@ export class FortressEngine {
     this.buildMode = null;
     this.commandMode = 'none';
     this.notifications = [];
+    this.warnedModelLoads.clear();
     this.camDesiredTarget.set(0, 0, 0);
     this.camTarget.set(0, 0, 0);
     this.desiredFrustumSize = 36;
@@ -1105,12 +1112,8 @@ export class FortressEngine {
     this.buildMode = null;
     this.commandMode = 'none';
     this.notifications = [];
-    this.rebuildAllMeshes();
-    for (const s of this.soldiers) {
-      if (s.hp > 0) {
-        this.ensureSoldierModelLoaded(s.modelId);
-      }
-    }
+    this.warnedModelLoads.clear();
+    this.rebuildAllMeshes(true);
     this.setPhase('playing');
     this.pushNotification('Resumed saved settlement.', 'success');
     this.hudDirty = true;
@@ -1334,10 +1337,14 @@ export class FortressEngine {
     const soldier = this.soldiers.find((s) => s.id === soldierId);
     if (!soldier) return;
     soldier.behaviorMode = mode;
+    if (mode === 'manual' && soldier.order !== 'attack_enemy') {
+      soldier.targetEnemyId = null;
+    }
     if (mode === 'assisted' && soldier.order === 'idle') {
       soldier.order = 'defend';
       soldier.defendPos = { x: soldier.x, z: soldier.z };
     }
+    this.unitNavPaths.delete(soldier.id);
     soundSynth.playSelect();
     this.pushNotification(`${soldier.name} switched to ${mode.toUpperCase()} mode.`, 'info');
     this.emitHud();
@@ -1592,7 +1599,7 @@ export class FortressEngine {
     bar.group.quaternion.copy(this.camera.quaternion);
   }
 
-  private rebuildAllMeshes(): void {
+  private rebuildAllMeshes(retryFailedModels = false): void {
     for (const n of this.resourceNodes) {
       if (n.remaining <= 0) continue;
       const mesh = createResourceNodeMesh(n.type, this.mats);
@@ -1619,7 +1626,7 @@ export class FortressEngine {
 
     for (const s of this.soldiers) {
       if (s.hp <= 0) continue;
-      this.createSoldierVisual(s);
+      this.createSoldierVisual(s, retryFailedModels);
     }
 
     for (const e of this.enemies) {
@@ -1644,11 +1651,18 @@ export class FortressEngine {
     this.buildingMeshes.set(b.id, { group, hpBar, level: b.level });
   }
 
-  private createSoldierVisual(s: SoldierData): void {
+  private disposeSoldierVisual(inst: InstantiatedGlbSoldier): void {
+    if (inst.mixer) {
+      inst.mixer.stopAllAction();
+      inst.mixer.uncacheRoot(inst.mixer.getRoot());
+    }
+    this.entitiesGroup.remove(inst.root);
+  }
+
+  private createSoldierVisual(s: SoldierData, retryFailed = false): void {
     const existing = this.soldierMeshes.get(s.id);
     if (existing) {
-      existing.inst.mixer?.stopAllAction();
-      this.entitiesGroup.remove(existing.inst.root);
+      this.disposeSoldierVisual(existing.inst);
       this.soldierMeshes.delete(s.id);
     }
     const inst = this.glbLib.instantiateSoldier(s.modelId, this.mats);
@@ -1658,23 +1672,50 @@ export class FortressEngine {
     const hpBar = this.createHealthBar(1.0, 2.0, 0x60a5fa);
     inst.root.add(hpBar.group);
     this.entitiesGroup.add(inst.root);
-    this.soldierMeshes.set(s.id, { inst, hpBar, phase: Math.random() * Math.PI * 2 });
+    this.soldierMeshes.set(s.id, {
+      inst,
+      hpBar,
+      phase: Math.random() * Math.PI * 2,
+      modelId: s.modelId,
+    });
     this.switchSoldierClip(inst, s.animState);
     if (inst.isFallback) {
-      this.ensureSoldierModelLoaded(s.modelId);
+      this.ensureSoldierModelLoaded(s.modelId, retryFailed);
     }
   }
 
-  private ensureSoldierModelLoaded(modelId: SoldierModelId): void {
-    if (this.glbLib.isLoaded(modelId) || this.glbLib.hasFailed(modelId)) return;
-    const wasLoading = this.glbLib.isLoading(modelId);
-    this.glbLib.loadModel(modelId).then((asset) => {
-      if (this.disposed) return;
-      if (asset) {
-        this.refreshFallbackSoldiersWithGlb(modelId);
-      } else if (!wasLoading) {
+  private ensureSoldierModelLoaded(modelId: SoldierModelId, retryFailed = false): void {
+    if (this.glbLib.isLoaded(modelId)) return;
+    const resolved = getStudentVariant(modelId);
+    if (!resolved || resolved.variant.id !== modelId) {
+      if (!this.warnedModelLoads.has(modelId)) {
+        this.warnedModelLoads.add(modelId);
         this.pushNotification(
-          `Model for ${formatSoldierDisplayName(modelId)} failed to load; using fallback guard.`,
+          `Saved student model "${modelId}" is unavailable; keeping its identity with a temporary fallback.`,
+          'warning',
+        );
+      }
+      return;
+    }
+    if (this.glbLib.hasFailed(modelId) && !retryFailed) {
+      if (!this.warnedModelLoads.has(modelId)) {
+        this.warnedModelLoads.add(modelId);
+        this.pushNotification(
+          `Model for ${formatSoldierDisplayName(modelId)} failed to load; keeping its identity with a temporary fallback.`,
+          'warning',
+        );
+      }
+      return;
+    }
+    this.glbLib.loadModel(modelId, { retryFailed }).then((asset) => {
+      if (this.disposed) return;
+      if (asset && asset.modelId === modelId) {
+        this.warnedModelLoads.delete(modelId);
+        this.refreshFallbackSoldiersWithGlb(modelId);
+      } else if (!this.warnedModelLoads.has(modelId)) {
+        this.warnedModelLoads.add(modelId);
+        this.pushNotification(
+          `Model for ${formatSoldierDisplayName(modelId)} failed to load; keeping its identity with a temporary fallback.`,
           'warning',
         );
       }
@@ -1687,7 +1728,14 @@ export class FortressEngine {
       if (s.hp <= 0) continue;
       if (targetModelId && s.modelId !== targetModelId) continue;
       const visual = this.soldierMeshes.get(s.id);
-      if (visual && visual.inst.isFallback) {
+      const isLoaded = this.glbLib.isLoaded(s.modelId);
+      if (
+        shouldReplaceSoldierVisual(
+          visual ? { modelId: visual.modelId, isFallback: visual.inst.isFallback } : undefined,
+          s.modelId,
+          isLoaded,
+        )
+      ) {
         this.createSoldierVisual(s);
       }
     }
@@ -2077,6 +2125,7 @@ export class FortressEngine {
     dt: number,
     kind: 'worker' | 'soldier',
     ignoreGoalBuildingId?: string,
+    options?: { targetEnemyId?: string | null; anchorEnemyX?: number; anchorEnemyZ?: number },
   ): void {
     const unitRadius = 0.36;
     const goalDist = distance2D(actor.x, actor.z, goalX, goalZ);
@@ -2086,8 +2135,15 @@ export class FortressEngine {
       return;
     }
 
+    const targetEnemyId = options?.targetEnemyId ?? null;
+    const anchorEnemyX = options?.anchorEnemyX ?? goalX;
+    const anchorEnemyZ = options?.anchorEnemyZ ?? goalZ;
+
     let nav = this.unitNavPaths.get(unitId);
-    const goalMoved = !nav || distance2D(nav.goalX, nav.goalZ, goalX, goalZ) > 0.65;
+    const goalMoved =
+      !nav ||
+      nav.targetEnemyId !== targetEnemyId ||
+      distance2D(nav.goalX, nav.goalZ, goalX, goalZ) > 0.65;
     if (!nav || nav.navVersion !== this.navVersion || goalMoved) {
       const waypoints = findFriendlyPath(actor.x, actor.z, goalX, goalZ, this.buildings, {
         clearance: 0.34,
@@ -2100,8 +2156,14 @@ export class FortressEngine {
         waypoints,
         lastGoalDist: goalDist,
         stallTime: 0,
+        targetEnemyId,
+        anchorEnemyX,
+        anchorEnemyZ,
       };
       this.unitNavPaths.set(unitId, nav);
+    } else {
+      nav.anchorEnemyX = anchorEnemyX;
+      nav.anchorEnemyZ = anchorEnemyZ;
     }
 
     // Drop reached intermediate waypoints
@@ -2114,10 +2176,10 @@ export class FortressEngine {
       }
     }
 
-    // If line to final goal is now clear, collapse directly onto goal
+    // Collapse directly onto goal only with extra clearance strictly above unitRadius
     if (
       nav.waypoints.length > 1 &&
-      hasClearFriendlyLine(actor.x, actor.z, goalX, goalZ, this.buildings, 0.34, ignoreGoalBuildingId)
+      hasClearFriendlyLine(actor.x, actor.z, goalX, goalZ, this.buildings, 0.42, ignoreGoalBuildingId)
     ) {
       nav.waypoints = [{ x: goalX, z: goalZ }];
     }
@@ -2132,38 +2194,62 @@ export class FortressEngine {
       return;
     }
 
-    let dirX = dx / dist;
-    let dirZ = dz / dist;
+    const headingX = dx / dist;
+    const headingZ = dz / dist;
+    let dirX = headingX;
+    let dirZ = headingZ;
 
-    // Gentle separation against nearby friendly units while moving to avoid stacking
+    // Sidestepping separation prevents stacking without reversing a unit away from its destination
     let sepX = 0;
     let sepZ = 0;
     const sepRange = 0.72;
-    for (const w2 of this.workers) {
-      if (kind === 'worker' && w2.id === unitId) continue;
-      if (w2.task === 'gathering') continue;
-      const sx = actor.x - w2.x;
-      const sz = actor.z - w2.z;
-      const sd = Math.hypot(sx, sz);
-      if (sd > 0.001 && sd < sepRange) {
-        const push = ((sepRange - sd) / sepRange) * 0.42;
-        sepX += (sx / sd) * push;
-        sepZ += (sz / sd) * push;
+    const sepScale = kind === 'soldier' && !targetEnemyId ? Math.min(1, goalDist / 0.85) : 1;
+    if (sepScale > 0.05) {
+      const addSeparation = (otherId: string, ox: number, oz: number) => {
+        const sx = actor.x - ox;
+        const sz = actor.z - oz;
+        const sd = Math.hypot(sx, sz);
+        if (sd > 0.001 && sd < sepRange) {
+          const push = ((sepRange - sd) / sepRange) * 0.42 * sepScale;
+          const nx = sx / sd;
+          const nz = sz / sd;
+          const dot = nx * headingX + nz * headingZ;
+          if (dot < -0.55) {
+            // Nearly head-on blocker: steer laterally using a deterministic tie-breaker instead of reversing
+            const side = unitId < otherId ? 1 : -1;
+            sepX += -headingZ * side * push;
+            sepZ += headingX * side * push;
+          } else {
+            sepX += nx * push;
+            sepZ += nz * push;
+          }
+        }
+      };
+
+      for (const w2 of this.workers) {
+        if (kind === 'worker' && w2.id === unitId) continue;
+        if (w2.task === 'gathering') continue;
+        addSeparation(w2.id, w2.x, w2.z);
       }
-    }
-    for (const s2 of this.soldiers) {
-      if (s2.hp <= 0 || (kind === 'soldier' && s2.id === unitId)) continue;
-      const sx = actor.x - s2.x;
-      const sz = actor.z - s2.z;
-      const sd = Math.hypot(sx, sz);
-      if (sd > 0.001 && sd < sepRange) {
-        const push = ((sepRange - sd) / sepRange) * 0.42;
-        sepX += (sx / sd) * push;
-        sepZ += (sz / sd) * push;
+      for (const s2 of this.soldiers) {
+        if (s2.hp <= 0 || (kind === 'soldier' && s2.id === unitId)) continue;
+        addSeparation(s2.id, s2.x, s2.z);
       }
     }
 
     if (sepX !== 0 || sepZ !== 0) {
+      // Remove excessive backward component so separation never stalls or reverses a unit
+      const sepDot = sepX * headingX + sepZ * headingZ;
+      if (sepDot < -0.15) {
+        const excess = sepDot + 0.15;
+        sepX -= headingX * excess;
+        sepZ -= headingZ * excess;
+      }
+      const sepLen = Math.hypot(sepX, sepZ);
+      if (sepLen > 0.55) {
+        sepX = (sepX / sepLen) * 0.55;
+        sepZ = (sepZ / sepLen) * 0.55;
+      }
       dirX += sepX;
       dirZ += sepZ;
       const len = Math.hypot(dirX, dirZ) || 1;
@@ -2185,7 +2271,7 @@ export class FortressEngine {
       actor.vx = movedX / dt;
       actor.vz = movedZ / dt;
     }
-    if (movedDist > 0.004) {
+    if (movedDist > 0.012) {
       actor.facing = Math.atan2(movedX, movedZ);
     }
 
@@ -2241,7 +2327,7 @@ export class FortressEngine {
         visual?.inst.mixer?.update(dt);
         if (s.deathTimer > 1.0) {
           if (visual) {
-            this.entitiesGroup.remove(visual.inst.root);
+            this.disposeSoldierVisual(visual.inst);
             this.soldierMeshes.delete(s.id);
           }
           if (this.selected?.kind === 'soldier' && this.selected.id === s.id) {
@@ -2255,20 +2341,93 @@ export class FortressEngine {
       }
 
       s.attackTimer = Math.max(0, s.attackTimer - dt);
-      const decision = selectSoldierTarget(s, this.enemies);
-      let nextAnim: SoldierData['animState'] = 'idle';
 
-      if (decision.moveTo) {
-        const d = distance2D(s.x, s.z, decision.moveTo.x, decision.moveTo.z);
-        if (d > 0.28) {
-          nextAnim = 'move';
-          this.moveFriendlyUnit(s, s.id, decision.moveTo.x, decision.moveTo.z, s.speed, dt, 'soldier');
-        } else if (s.order === 'move') {
+      // Clear stale explicit attack target if that enemy has died
+      if (s.order === 'attack_enemy' && s.targetEnemyId) {
+        const stillAlive = this.enemies.some((e) => e.id === s.targetEnemyId && e.hp > 0);
+        if (!stillAlive) {
+          s.targetEnemyId = null;
+          s.order = 'defend';
+          this.unitNavPaths.delete(s.id);
+        }
+      }
+
+      // Commit move order arrival BEFORE selectSoldierTarget runs so assisted detection
+      // cannot oscillate across the arrival radius against an active moveTarget
+      if (s.order === 'move' && s.moveTarget) {
+        const distToMove = distance2D(s.x, s.z, s.moveTarget.x, s.moveTarget.z);
+        const existingNav = this.unitNavPaths.get(s.id);
+        const crowdedArrival =
+          existingNav &&
+          !existingNav.targetEnemyId &&
+          existingNav.stallTime >= 0.45 &&
+          distToMove <= 1.05;
+        if (distToMove <= SOLDIER_MOVE_ARRIVAL_DIST || crowdedArrival) {
+          if (crowdedArrival) {
+            s.defendPos = { x: s.x, z: s.z };
+          }
           s.order = 'defend';
           s.moveTarget = null;
           s.vx = 0;
           s.vz = 0;
           this.unitNavPaths.delete(s.id);
+        }
+      }
+
+      const wasAttacking = s.animState === 'attack';
+      const decision = selectSoldierTarget(s, this.enemies, { isAttacking: wasAttacking });
+      if (s.behaviorMode === 'assisted' && s.order !== 'attack_enemy') {
+        s.targetEnemyId = decision.targetEnemy?.id ?? null;
+      }
+
+      let nextAnim: SoldierData['animState'] = 'idle';
+
+      if (decision.moveTo) {
+        if (decision.targetEnemy) {
+          // Approach a cached standoff firing position inside attackRange rather than
+          // chasing a moving enemy's exact center coordinates every frame
+          const enemy = decision.targetEnemy;
+          const existingNav = this.unitNavPaths.get(s.id);
+          const canReuseStandPos =
+            existingNav &&
+            existingNav.navVersion === this.navVersion &&
+            existingNav.targetEnemyId === enemy.id &&
+            (distance2D(existingNav.goalX, existingNav.goalZ, enemy.x, enemy.z) <=
+              s.attackRange - 0.15 ||
+              distance2D(existingNav.anchorEnemyX, existingNav.anchorEnemyZ, enemy.x, enemy.z) <
+                0.65);
+          const moveGoal = canReuseStandPos
+            ? { x: existingNav.goalX, z: existingNav.goalZ }
+            : computeAttackApproachPoint(s.x, s.z, enemy.x, enemy.z, s.attackRange, this.buildings);
+
+          nextAnim = 'move';
+          this.moveFriendlyUnit(s, s.id, moveGoal.x, moveGoal.z, s.speed, dt, 'soldier', undefined, {
+            targetEnemyId: enemy.id,
+            anchorEnemyX: enemy.x,
+            anchorEnemyZ: enemy.z,
+          });
+        } else {
+          const d = distance2D(s.x, s.z, decision.moveTo.x, decision.moveTo.z);
+          if (d > SOLDIER_MOVE_ARRIVAL_DIST) {
+            nextAnim = 'move';
+            this.moveFriendlyUnit(
+              s,
+              s.id,
+              decision.moveTo.x,
+              decision.moveTo.z,
+              s.speed,
+              dt,
+              'soldier',
+            );
+          } else {
+            if (s.order === 'move' || s.order === 'attack_location') {
+              s.order = 'defend';
+              s.moveTarget = null;
+            }
+            s.vx = 0;
+            s.vz = 0;
+            this.unitNavPaths.delete(s.id);
+          }
         }
       } else if (decision.shouldAttack && decision.targetEnemy) {
         nextAnim = 'attack';
@@ -2282,6 +2441,10 @@ export class FortressEngine {
           soundSynth.playAttack();
         }
       } else {
+        if (s.order === 'attack_location' && s.moveTarget) {
+          s.order = 'defend';
+          s.moveTarget = null;
+        }
         s.vx = 0;
         s.vz = 0;
         this.unitNavPaths.delete(s.id);

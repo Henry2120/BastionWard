@@ -16,9 +16,14 @@ import {
   SaveGameData,
   SoldierData,
   SoldierModelId,
+  SoldierOrder,
   STARTING_RESOURCES,
   WorkerData,
 } from './types';
+
+export const SOLDIER_MOVE_ARRIVAL_DIST = 0.45;
+export const SOLDIER_DEFEND_RETURN_DIST = 0.85;
+export const SOLDIER_ATTACK_EXIT_BUFFER = 0.35;
 
 export function createSeededRng(seed: number): () => number {
   let a = (seed >>> 0) || 1;
@@ -894,11 +899,60 @@ export function findBlockingBuilding(
   return closest;
 }
 
+export function computeAttackApproachPoint(
+  soldierX: number,
+  soldierZ: number,
+  targetX: number,
+  targetZ: number,
+  attackRange: number,
+  buildings: BuildingData[] = [],
+): { x: number; z: number } {
+  const dx = soldierX - targetX;
+  const dz = soldierZ - targetZ;
+  const d = Math.hypot(dx, dz);
+  const standDist = Math.max(1.2, attackRange - 0.55);
+  const baseAngle = d > 0.001 ? Math.atan2(dz, dx) : 0;
+
+  const angleOffsets = [0, 0.45, -0.45, 0.9, -0.9, 1.35, -1.35, Math.PI];
+  let bestCandidate: { x: number; z: number } | null = null;
+  let bestScore = Infinity;
+
+  for (const offset of angleOffsets) {
+    const angle = baseAngle + offset;
+    const rawX = Math.max(-26.2, Math.min(26.2, targetX + Math.cos(angle) * standDist));
+    const rawZ = Math.max(-26.2, Math.min(26.2, targetZ + Math.sin(angle) * standDist));
+    const pushed =
+      buildings.length > 0
+        ? resolveNonWallBuildingPush(rawX, rawZ, 0.42, buildings)
+        : { x: rawX, z: rawZ };
+    const distToTarget = distance2D(pushed.x, pushed.z, targetX, targetZ);
+    if (distToTarget <= attackRange - 0.1) {
+      const score = distance2D(soldierX, soldierZ, pushed.x, pushed.z) + Math.abs(offset) * 1.4;
+      if (score < bestScore) {
+        bestScore = score;
+        bestCandidate = pushed;
+      }
+    }
+  }
+
+  if (bestCandidate) {
+    return bestCandidate;
+  }
+
+  return buildings.length > 0
+    ? resolveNonWallBuildingPush(targetX, targetZ, 0.42, buildings)
+    : { x: targetX, z: targetZ };
+}
+
 export function selectSoldierTarget(
   soldier: SoldierData,
   enemies: EnemyData[],
+  options?: { isAttacking?: boolean },
 ): { targetEnemy: EnemyData | null; moveTo: { x: number; z: number } | null; shouldAttack: boolean } {
   const living = enemies.filter((e) => e.hp > 0);
+  const engageRange = options?.isAttacking
+    ? soldier.attackRange + SOLDIER_ATTACK_EXIT_BUFFER
+    : soldier.attackRange;
 
   if (soldier.behaviorMode === 'manual') {
     if (soldier.order === 'attack_enemy' && soldier.targetEnemyId) {
@@ -907,8 +961,8 @@ export function selectSoldierTarget(
         const d = distance2D(soldier.x, soldier.z, target.x, target.z);
         return {
           targetEnemy: target,
-          moveTo: d > soldier.attackRange ? { x: target.x, z: target.z } : null,
-          shouldAttack: d <= soldier.attackRange,
+          moveTo: d > engageRange ? { x: target.x, z: target.z } : null,
+          shouldAttack: d <= engageRange,
         };
       }
     }
@@ -919,50 +973,76 @@ export function selectSoldierTarget(
         const d = distance2D(soldier.x, soldier.z, near.x, near.z);
         return {
           targetEnemy: near,
-          moveTo: d > soldier.attackRange ? { x: near.x, z: near.z } : null,
-          shouldAttack: d <= soldier.attackRange,
+          moveTo: d > engageRange ? { x: near.x, z: near.z } : null,
+          shouldAttack: d <= engageRange,
         };
       }
-      return { targetEnemy: null, moveTo: soldier.moveTarget, shouldAttack: false };
+      const distMove = distance2D(soldier.x, soldier.z, soldier.moveTarget.x, soldier.moveTarget.z);
+      if (distMove > SOLDIER_MOVE_ARRIVAL_DIST) {
+        return { targetEnemy: null, moveTo: soldier.moveTarget, shouldAttack: false };
+      }
+      return { targetEnemy: null, moveTo: null, shouldAttack: false };
     }
 
     if (soldier.order === 'move' && soldier.moveTarget) {
-      return { targetEnemy: null, moveTo: soldier.moveTarget, shouldAttack: false };
+      const distMove = distance2D(soldier.x, soldier.z, soldier.moveTarget.x, soldier.moveTarget.z);
+      if (distMove > SOLDIER_MOVE_ARRIVAL_DIST) {
+        return { targetEnemy: null, moveTo: soldier.moveTarget, shouldAttack: false };
+      }
+      return { targetEnemy: null, moveTo: null, shouldAttack: false };
     }
 
     // Manual defend or idle: only strike enemies inside immediate attack range without chasing
-    const immediate = findClosestEnemyInRange(soldier.x, soldier.z, living, soldier.attackRange);
+    const immediate = findClosestEnemyInRange(soldier.x, soldier.z, living, engageRange);
     if (immediate) {
       return { targetEnemy: immediate, moveTo: null, shouldAttack: true };
     }
     const distToDefend = distance2D(soldier.x, soldier.z, soldier.defendPos.x, soldier.defendPos.z);
-    if (soldier.order === 'defend' && distToDefend > 0.6) {
+    if (soldier.order === 'defend' && distToDefend > SOLDIER_DEFEND_RETURN_DIST) {
       return { targetEnemy: null, moveTo: soldier.defendPos, shouldAttack: false };
     }
     return { targetEnemy: null, moveTo: null, shouldAttack: false };
   }
 
-  // Assisted mode: detect enemies within detectionRange, engage, or return to defendPos
+  // Assisted mode: complete explicit move orders before auto-acquiring enemies
   if (soldier.order === 'move' && soldier.moveTarget) {
     const distMove = distance2D(soldier.x, soldier.z, soldier.moveTarget.x, soldier.moveTarget.z);
-    if (distMove > 0.5) {
+    if (distMove > SOLDIER_MOVE_ARRIVAL_DIST) {
       return { targetEnemy: null, moveTo: soldier.moveTarget, shouldAttack: false };
     }
   }
 
-  const detected = findClosestEnemyInRange(soldier.x, soldier.z, living, soldier.detectionRange);
+  // Slight target stickiness prevents flip-flopping between nearly equidistant moving enemies
+  const closest = findClosestEnemyInRange(soldier.x, soldier.z, living, soldier.detectionRange);
+  let detected = closest;
+  if (soldier.targetEnemyId) {
+    const current = living.find((e) => e.id === soldier.targetEnemyId) ?? null;
+    if (current) {
+      const currentDist = distance2D(soldier.x, soldier.z, current.x, current.z);
+      const maxStickyRange = options?.isAttacking
+        ? Math.max(soldier.detectionRange, engageRange)
+        : soldier.detectionRange;
+      if (currentDist <= maxStickyRange) {
+        const closestDist = closest ? distance2D(soldier.x, soldier.z, closest.x, closest.z) : Infinity;
+        if (currentDist <= closestDist + 0.8) {
+          detected = current;
+        }
+      }
+    }
+  }
+
   if (detected) {
     const d = distance2D(soldier.x, soldier.z, detected.x, detected.z);
     return {
       targetEnemy: detected,
-      moveTo: d > soldier.attackRange ? { x: detected.x, z: detected.z } : null,
-      shouldAttack: d <= soldier.attackRange,
+      moveTo: d > engageRange ? { x: detected.x, z: detected.z } : null,
+      shouldAttack: d <= engageRange,
     };
   }
 
   // Return to defendPos when no enemies are nearby
   const distHome = distance2D(soldier.x, soldier.z, soldier.defendPos.x, soldier.defendPos.z);
-  if (distHome > 0.7) {
+  if (distHome > SOLDIER_DEFEND_RETURN_DIST) {
     return { targetEnemy: null, moveTo: soldier.defendPos, shouldAttack: false };
   }
   return { targetEnemy: null, moveTo: null, shouldAttack: false };
@@ -1081,11 +1161,137 @@ export function createEnemyUnit(
   };
 }
 
+export function shouldReplaceSoldierVisual(
+  currentVisual: { modelId: SoldierModelId; isFallback: boolean } | undefined,
+  soldierModelId: SoldierModelId,
+  isTargetModelLoaded: boolean,
+): boolean {
+  if (!currentVisual) return true;
+  if (currentVisual.modelId !== soldierModelId) return true;
+  if (currentVisual.isFallback && isTargetModelLoaded) return true;
+  return false;
+}
+
+const VALID_SOLDIER_ORDERS = new Set<SoldierOrder>([
+  'idle',
+  'move',
+  'attack_enemy',
+  'attack_location',
+  'defend',
+]);
+const VALID_ANIM_STATES = new Set<SoldierData['animState']>(['idle', 'move', 'attack', 'death']);
+
+function isFinitePoint(value: unknown): value is { x: number; z: number } {
+  if (!value || typeof value !== 'object') return false;
+  const pt = value as { x?: unknown; z?: unknown };
+  return typeof pt.x === 'number' && Number.isFinite(pt.x) && typeof pt.z === 'number' && Number.isFinite(pt.z);
+}
+
+function normalizeSavedSoldier(raw: unknown): SoldierData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const entry = raw as Partial<SoldierData>;
+  if (typeof entry.id !== 'string' || entry.id.trim().length === 0) return null;
+  if (typeof entry.modelId !== 'string' || entry.modelId.trim().length === 0) return null;
+
+  const modelId = entry.modelId === entry.modelId.trim() ? entry.modelId : entry.modelId.trim();
+  const x = typeof entry.x === 'number' && Number.isFinite(entry.x) ? entry.x : 0;
+  const z = typeof entry.z === 'number' && Number.isFinite(entry.z) ? entry.z : 0;
+  const base = createSoldierUnit(
+    entry.id,
+    typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : modelId,
+    modelId,
+    x,
+    z,
+  );
+
+  const maxHp =
+    typeof entry.maxHp === 'number' && Number.isFinite(entry.maxHp) && entry.maxHp > 0
+      ? entry.maxHp
+      : base.maxHp;
+  const hp =
+    typeof entry.hp === 'number' && Number.isFinite(entry.hp)
+      ? Math.max(0, Math.min(maxHp, entry.hp))
+      : maxHp;
+
+  return {
+    ...base,
+    id: entry.id,
+    name: typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : modelId,
+    archetype: 'infantry',
+    modelId,
+    x,
+    z,
+    vx: typeof entry.vx === 'number' && Number.isFinite(entry.vx) ? entry.vx : 0,
+    vz: typeof entry.vz === 'number' && Number.isFinite(entry.vz) ? entry.vz : 0,
+    facing: typeof entry.facing === 'number' && Number.isFinite(entry.facing) ? entry.facing : 0,
+    hp,
+    maxHp,
+    speed: typeof entry.speed === 'number' && Number.isFinite(entry.speed) && entry.speed > 0 ? entry.speed : base.speed,
+    attackDamage:
+      typeof entry.attackDamage === 'number' && Number.isFinite(entry.attackDamage)
+        ? entry.attackDamage
+        : base.attackDamage,
+    attackRange:
+      typeof entry.attackRange === 'number' && Number.isFinite(entry.attackRange) && entry.attackRange > 0
+        ? entry.attackRange
+        : base.attackRange,
+    detectionRange:
+      typeof entry.detectionRange === 'number' && Number.isFinite(entry.detectionRange) && entry.detectionRange > 0
+        ? entry.detectionRange
+        : base.detectionRange,
+    attackCooldown:
+      typeof entry.attackCooldown === 'number' && Number.isFinite(entry.attackCooldown) && entry.attackCooldown > 0
+        ? entry.attackCooldown
+        : base.attackCooldown,
+    attackTimer:
+      typeof entry.attackTimer === 'number' && Number.isFinite(entry.attackTimer)
+        ? Math.max(0, entry.attackTimer)
+        : 0,
+    behaviorMode: entry.behaviorMode === 'manual' ? 'manual' : 'assisted',
+    order: entry.order && VALID_SOLDIER_ORDERS.has(entry.order) ? entry.order : 'defend',
+    moveTarget: isFinitePoint(entry.moveTarget) ? { x: entry.moveTarget.x, z: entry.moveTarget.z } : null,
+    defendPos: isFinitePoint(entry.defendPos) ? { x: entry.defendPos.x, z: entry.defendPos.z } : { x, z },
+    targetEnemyId:
+      typeof entry.targetEnemyId === 'string' && entry.targetEnemyId.length > 0
+        ? entry.targetEnemyId
+        : null,
+    animState:
+      entry.animState && VALID_ANIM_STATES.has(entry.animState) ? entry.animState : 'idle',
+    deathTimer:
+      typeof entry.deathTimer === 'number' && Number.isFinite(entry.deathTimer)
+        ? Math.max(0, entry.deathTimer)
+        : 0,
+    hitFlash:
+      typeof entry.hitFlash === 'number' && Number.isFinite(entry.hitFlash)
+        ? Math.max(0, entry.hitFlash)
+        : 0,
+  };
+}
+
+function getMinimumNextIdCounter(entities: Array<{ id?: unknown }>): number {
+  let minNext = 100;
+  for (const item of entities) {
+    if (!item || typeof item.id !== 'string') continue;
+    const match = item.id.match(/_(\d+)$/);
+    if (!match) continue;
+    const num = Number(match[1]);
+    if (Number.isFinite(num) && num + 1 > minNext) {
+      minNext = num + 1;
+    }
+  }
+  return minNext;
+}
+
 export function serializeGameState(state: Omit<SaveGameData, 'version' | 'savedAt'>): string {
   const payload: SaveGameData = {
     version: SAVE_VERSION,
     savedAt: new Date().toISOString(),
     ...state,
+    soldiers: state.soldiers.map((s) => ({
+      ...s,
+      moveTarget: s.moveTarget ? { x: s.moveTarget.x, z: s.moveTarget.z } : null,
+      defendPos: { x: s.defendPos.x, z: s.defendPos.z },
+    })),
   };
   return JSON.stringify(payload);
 }
@@ -1099,6 +1305,22 @@ export function deserializeGameState(raw: string): SaveGameData | null {
       return null;
     }
     if (typeof parsed.seed !== 'number' || !parsed.stats) return null;
+    const soldiers = Array.isArray(parsed.soldiers)
+      ? parsed.soldiers
+          .map((entry) => normalizeSavedSoldier(entry))
+          .filter((s): s is SoldierData => s !== null)
+      : [];
+    const enemies = Array.isArray(parsed.enemies) ? parsed.enemies : [];
+    const parsedNextId =
+      typeof parsed.nextIdCounter === 'number' && Number.isFinite(parsed.nextIdCounter)
+        ? parsed.nextIdCounter
+        : 100;
+    const minNextId = getMinimumNextIdCounter([
+      ...parsed.buildings,
+      ...parsed.workers,
+      ...soldiers,
+      ...enemies,
+    ]);
     return {
       version: SAVE_VERSION,
       savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : new Date().toISOString(),
@@ -1112,9 +1334,9 @@ export function deserializeGameState(raw: string): SaveGameData | null {
       resourceNodes: Array.isArray(parsed.resourceNodes) ? parsed.resourceNodes : [],
       buildings: parsed.buildings,
       workers: parsed.workers,
-      soldiers: Array.isArray(parsed.soldiers) ? parsed.soldiers : [],
-      enemies: Array.isArray(parsed.enemies) ? parsed.enemies : [],
-      nextIdCounter: typeof parsed.nextIdCounter === 'number' ? parsed.nextIdCounter : 100,
+      soldiers,
+      enemies,
+      nextIdCounter: Math.max(parsedNextId, minNextId),
     };
   } catch {
     return null;
